@@ -59,6 +59,16 @@ cd leyinbox-mac
 ./build.sh                      # 产物 build/乐音盒.app（内嵌服务端）
 ```
 
+或直接下载打包好的 [乐音盒 v0.3.0（macOS）](https://github.com/songyaru/leyinbox/releases/tag/v0.3.0)，解压拖入「应用程序」。
+
+服务端内嵌在 app 里，**app 启动即自动拉起服务，不用手动启动**：
+
+- app 启动探活 `127.0.0.1:18080/api/health`——通 → 收养已在跑的实例；不通 → 拉起内嵌服务
+- 之后看护子进程：崩了 2s 重启，挂死重拉；app 退出时带走
+- 曲库与下载数据家：`~/Library/Application Support/LeyinBox`
+- 总闸：app 设置 ⌘, →「自动拉起服务」（默认开）
+- 音箱桥接 / Windows 客户端经局域网指向 `http://<这台 Mac 的 IP>:18080` 即可
+
 ### Windows 客户端
 
 ```sh
