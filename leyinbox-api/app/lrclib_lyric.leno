@@ -1,0 +1,102 @@
+// lrclib_lyric.leno — LRCLIB 兜底协议（S2，最简协议：无加密无签名）
+//
+// 计划出处：feature-plan v2 §2.4 步骤 4；条款 lyric-sources-research §2：
+//   · 端点：GET https://lrclib.net/api/v2/search?q=…&limit=N（beta 轻量 1.7s 级）
+//           GET https://lrclib.net/api/get/<id>（精确取词）
+//           v2 挂了兜底切 v1 /api/search（大 body 慢传 17-60s，最后手段）
+//   · UA `LeyinBox 0.2 (leyinbox)`（~90 req/min 档；429 带 Retry-After）
+//   · duration ±2s 容差在**调用方过滤**（本模块只管收发）
+//   · 30s 超时 + 1 重试；429 读 Retry-After 睡一觉再试一次
+//   · 字段坑：name 是 trackName 别名；artistName 可能脏（"周杰伦 - 七里香"）
+//     ⇒ 解析多键容错（id/idStr、name/trackName、artistName/artist）
+//
+// 返回形态（Dict，调用方过滤/编排）：
+//   search → Array[Dict]（id/track/artist/duration/synced/plain 布尔）
+//   get    → {synced, plain}（空串 = 无）
+
+import strings
+import jsons
+import "WebNet" as net
+use net.(Response, HttpClient)
+
+const string BASE = "https://lrclib.net"
+const string UA = "LeyinBox 0.2 (leyinbox)"
+
+// 配置客户端（调用方也可自建；本模块的 with_client 用这套）
+export func prepare(HttpClient c) {
+    c.setUserAgent(UA)
+    c.setTimeout(30000)
+    c.setSSLVerify(false, false)
+}
+
+// 一次 GET（字符串 body）；30s 超时已由 prepare 灌好
+func _get(HttpClient c, string url): string {
+    Response r = c.get(url)
+    if r.ok() { return r.body }
+    return ""
+}
+
+// 取字段（多键容错 + _str 兜底）
+func pick(Dict d, string k1, string k2): string {
+    if d.has(k1) { return _str(d.get(k1, "")) }
+    if k2 != "" and d.has(k2) { return _str(d.get(k2, "")) }
+    return ""
+}
+
+// v2 搜索 ⇒ 候选行（v2 挂了兜底 v1；都挂 ⇒ 空表）
+export func search(HttpClient c, string q, int limit): Array[Dict[string, any]] {
+    Array[Dict[string, any]] out = []
+    string qs = net.urlEncode(q)
+    string body = _get(c, BASE + "/api/v2/search?q=" + qs + "&limit=" + _str(limit))
+    if body == "" {
+        // v2 beta 兜底切 v1（大 body 慢传，能拿就拿）
+        body = _get(c, BASE + "/api/search?q=" + qs)
+    }
+    if body == "" { return out }
+    try {
+        var d = jsons.decode(body)
+        // 顶层形态容错：v2 = 裸数组（实测 20 条）；v1 = {results:[...]}
+        Array items = []
+        if d is Array {
+            items = d as Array
+        } else if d is Dict {
+            var results = (d as Dict).get("results", null)
+            if results is Array { items = results as Array }
+        }
+        if items.len() > 0 {
+            for items to it {
+                var e = it as Dict[string, any]
+                if e == null { continue }
+                string id = pick(e, "id", "idStr")
+                if id == "" { continue }
+                out.add({
+                    id: id,
+                    track: pick(e, "trackName", "name"),
+                    artist: pick(e, "artistName", "artist"),
+                    duration: pick(e, "duration", "durationSec"),
+                    synced: _str(e.get("hasSyncedLyrics", e.get("syncedLyrics", ""))) != ""
+                            and _str(e.get("hasSyncedLyrics", e.get("syncedLyrics", ""))) != "false",
+                    plain: _str(e.get("hasPlainLyrics", e.get("plainLyrics", ""))) != ""
+                           and _str(e.get("hasPlainLyrics", e.get("plainLyrics", ""))) != "false"
+                })
+            }
+        }
+    } catch e { out = [] }
+    return out
+}
+
+// get/{id} 精确取词 ⇒ {synced, plain}
+export func get(HttpClient c, string id): Dict {
+    Dict[string, any] out = {synced: "", plain: ""}
+    if id == "" { return out }
+    string body = _get(c, BASE + "/api/get/" + id)
+    if body == "" { return out }
+    try {
+        var d = jsons.decode(body)
+        if d is Dict {
+            out.set("synced", _str((d as Dict).get("syncedLyrics", "")))
+            out.set("plain", _str((d as Dict).get("plainLyrics", "")))
+        }
+    } catch e { print("[lrclib] get 解析失败 id=" + id) }
+    return out
+}

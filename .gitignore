@@ -1,0 +1,61 @@
+# 构建产物
+leyinbox-mac/.build/
+leyinbox-mac/build/
+leyinbox-win/src/**/bin/
+leyinbox-win/src/**/obj/
+
+# 服务端运行时数据（曲库/快照日志/测试夹具）
+leyinbox-api/library/
+leyinbox-api/data/
+leyinbox-api/test-local/
+
+# 上游仓库与研究文档
+LenoMusic/
+research/
+spike/
+leyinbox-api/docs/*research*.md
+leyinbox-win/docs/research-stack.md
+leyinbox-win/docs/research-progress.md
+leyinbox-mac/docs/research-apple-music.md
+leyinbox-mac/docs/apple-music-ax/
+
+# 工程/设计文档与台账（开发期留盘不上传）
+PLAN.md
+PRODUCT.md
+DESIGN.md
+leyinbox-api/PROGRESS.md
+leyinbox-api/REVIEW.md
+leyinbox-win/docs/PROGRESS.md
+leyinbox-mac/docs/handoff-report.md
+leyinbox-mac/docs/fix-report.md
+leyinbox-mac/docs/implementation-plan.md
+leyinbox-api/docs/*-progress.md
+leyinbox-mac/docs/*-progress.md
+leyinbox-win/docs/*-progress.md
+
+# 临时截图
+leyinbox-mac/docs/screenshots/_tmp-*.png
+
+# Windows 版开发中，完成后入库
+leyinbox-win/
+
+# 宣传片素材
+promo-video/
+
+# 内部证据图与草稿（留盘不传）
+leyinbox-mac/docs/icon-drafts/
+leyinbox-mac/docs/test-evidence/
+leyinbox-mac/docs/test-evidence2/
+leyinbox-mac/docs/screenshots/*
+!leyinbox-mac/docs/screenshots/01-search-initial.png
+!leyinbox-mac/docs/screenshots/04-player-playing.png
+leyinbox-mac/docs/bugs.md
+leyinbox-mac/icon-1024-backup-note-icon.png
+
+# 工作区残渣
+.team-task-*.json
+.impeccable/
+.build/
+
+# 系统杂项
+.DS_Store

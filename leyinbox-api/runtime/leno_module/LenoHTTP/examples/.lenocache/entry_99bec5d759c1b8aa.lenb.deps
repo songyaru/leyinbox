@@ -1,0 +1,18 @@
+LENODEPS2
+BIN	27caa1bdf6419e2
+14
+11937	d3802c022f2ea71b	/Users/syr/jobs/searchMusic/spike/LenoLang/build/leno_module/LenoHTTP/lib/HTTP.leno
+36420	4d0e4847a87e0931	/Users/syr/jobs/searchMusic/spike/LenoLang/build/leno_module/LenoHTTP/lib/http_app.leno
+3627	2456ea533e600e52	/Users/syr/jobs/searchMusic/spike/LenoLang/build/leno_module/LenoHTTP/lib/http_static.leno
+12250	abf3914cf6a17f67	/Users/syr/jobs/searchMusic/spike/LenoLang/build/leno_module/LenoMIME/lib/MIME.leno
+14130	cfc2a0fab9fcf9ae	/Users/syr/jobs/searchMusic/spike/LenoLang/build/leno_module/LenoHTTP/lib/http_parse.leno
+3792	5de85f8ee8961533	/Users/syr/jobs/searchMusic/spike/LenoLang/build/leno_module/LenoHTTP/lib/http_date.leno
+32258	59072db6304f7cf1	/Users/syr/jobs/searchMusic/spike/LenoLang/build/leno_module/LenoHTTP/lib/http_server.leno
+3990	18253253ce4aa8e3	/Users/syr/jobs/searchMusic/spike/LenoLang/build/leno_module/LenoCompress/lib/Compress.leno
+23731	f7fd751e490c9607	/Users/syr/jobs/searchMusic/spike/LenoLang/build/leno_module/LenoCompress/lib/compress_inflate.leno
+4495	a29e87d654e7100a	/Users/syr/jobs/searchMusic/spike/LenoLang/build/leno_module/LenoCompress/lib/compress_crc.leno
+12264	4f7f3f50f22f0575	/Users/syr/jobs/searchMusic/spike/LenoLang/build/leno_module/LenoResult/lib/Result.leno
+4499	17502a0aa8859dfb	/Users/syr/jobs/searchMusic/spike/LenoLang/build/leno_module/LenoZlib/lib/Zlib.leno
+7792	e964c0b6eefbed55	/Users/syr/jobs/searchMusic/spike/LenoLang/build/leno_module/LenoHTTP/lib/http_typed.leno
+468	1bbfc6481b87e725	/Users/syr/jobs/searchMusic/spike/LenoLang/build/leno_module/LenoHTTP/leno.toml
+END

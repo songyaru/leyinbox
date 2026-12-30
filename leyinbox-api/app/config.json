@@ -1,0 +1,13 @@
+{
+  "host": "0.0.0.0",
+  "port": 18080,
+  "workers": 4,
+  "max_download_tasks": 2,
+  "library_dir": "../library",
+  "data_dir": "../data",
+  "token": "",
+  "default_quality": "flac",
+  "probe_budget_ms": 8000,
+  "sources": "kuwo,kugou,netease,qq,yinyueku",
+  "library_dirs": "../library"
+}

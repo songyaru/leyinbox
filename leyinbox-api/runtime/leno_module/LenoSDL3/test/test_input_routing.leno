@@ -1,0 +1,233 @@
+// test_input_routing.leno —— 子控件命中路由 + 点击同步焦点（★ 2026-12-06）
+//
+// 背景：窗口把鼠标事件**广播**给所有控件，容器也把事件无条件转发给所有子控件 ⇒ 每个控件都要
+//   自己写 `contains` 守卫，漏一处就"穿透"（TreeView 右键菜单曾弹到编辑器/终端上）。
+// 现在容器把**鼠标按下 / 滚轮**只投给命中的那个子控件（弹层展开时退回广播保兼容）；
+//   鼠标按下还会把窗口焦点链同步到点中的可聚焦控件（不再是 Tab 独占）。
+//
+// 本测试钉住：
+//   ① 兄弟控件不再收到对方区域上的鼠标按下 / 滚轮（用"故意不写守卫"的探针控件验证）
+//   ② 点谁聚焦谁：点另一个 Edit ⇒ 原 Edit 必须 blur（否则广播键盘会两边一起收字符）
+//   ③ 鼠标捕获：在 A 按下后拖到 B 上松开，移动/松开仍归 A
+//   ④ 键盘只投焦点控件：焦点在 ed1 时按 ←，ed2 的光标不能动
+//   ⑤ SpinBox 的焦点落在**内嵌 Edit** 上（键盘只投焦点控件后文字才输得进去）
+//   ⑥ 自定义复合控件实现 Focusable ⇒ 窗口也能把焦点交给它内嵌的 Edit
+import "SDL3" as SDL3
+use SDL3.(Event, Renderer, HBox, VBox, Edit, SpinBox, Widget, HitTest, Focusable, Scancode)
+
+int gFail = 0
+
+// 自定义复合控件：内部塞一个 Edit，通过 Focusable 上报它（模拟第三方控件）
+export struct MyBox impl Widget, HitTest, Focusable {
+    float x = 0.0, y = 0.0, w = 100.0, h = 40.0
+    Edit inner
+    func get_w(): float { return w }
+    func get_h(): float { return h }
+    func set_pos(float px, float py) {
+        x = px; y = py
+        inner.set_pos(px + 2.0, py + 4.0)
+    }
+    func set_size(float sw, float sh) {
+        w = sw; h = sh
+        inner.set_size(sw - 4.0, sh - 8.0)
+    }
+    func contains(float mx, float my): bool {
+        return mx >= x and mx <= x + w and my >= y and my <= y + h
+    }
+    func focus_target(): Widget { return inner }
+    func process(Event ev) { inner.process(ev) }
+    func render(Renderer r) { inner.render(r) }
+    func dispose() { inner.dispose() }
+}
+
+func check(bool c, string w) {
+    if c { print("[PASS] " + w + "\n") }
+    else { gFail = gFail + 1; print("[FAIL] " + w + "\n") }
+}
+
+// 探针控件：process **故意不判** contains（模拟漏写守卫的控件）——
+//   若路由层还在广播，它会收到兄弟控件区域上的点击，测试就会失败。
+export struct ProbeBox impl Widget, HitTest {
+    float x = 0.0, y = 0.0, w = 100.0, h = 60.0
+    int downs = 0
+    int wheels = 0
+    int moves = 0
+    int ups = 0
+    int keys = 0
+    func get_w(): float { return w }
+    func get_h(): float { return h }
+    func set_pos(float px, float py) { x = px; y = py }
+    func set_size(float sw, float sh) { w = sw; h = sh }
+    func contains(float mx, float my): bool {
+        return mx >= x and mx <= x + w and my >= y and my <= y + h
+    }
+    func process(Event ev) {
+        if ev.isMouseButtonDown() { downs = downs + 1 }
+        if ev.isMouseWheel() { wheels = wheels + 1 }
+        if ev.isMouseMotion() { moves = moves + 1 }
+        if ev.isMouseButtonUp() { ups = ups + 1 }
+        if ev.isKeyDown() { keys = keys + 1 }
+    }
+    func render(Renderer r) {}
+    func dispose() {}
+}
+
+main() {
+    if not SDL3.initVideo() { print("[FAIL] initVideo: " + SDL3.getError() + "\n"); return }
+    var win = SDL3.createWindow({title: "input routing", w: 700, h: 400})
+    if not win.ok { print("[FAIL] 建窗口失败\n"); return }
+
+    var root = SDL3.createVBox({x: 0, y: 0, w: 700, h: 400, pad_x: 0, pad_y: 0, spacing: 0})
+    var row1 = SDL3.createHBox({w: 700, h: 100, pad_x: 0, pad_y: 0, spacing: 0})
+    var p1 = new ProbeBox(x = 0.0, y = 0.0, w = 200.0, h = 100.0)
+    var p2 = new ProbeBox(x = 200.0, y = 0.0, w = 200.0, h = 100.0)
+    row1.add(p1, {basis: 200, shrink: 0})
+    row1.add(p2, {basis: 200, shrink: 0})
+    root.add(row1, {basis: 100, shrink: 0})
+
+    var row2 = SDL3.createHBox({w: 700, h: 40, pad_x: 0, pad_y: 0, spacing: 0})
+    Edit ed1 = SDL3.createEdit({text: "A"})
+    Edit ed2 = SDL3.createEdit({text: "B"})
+    SpinBox spin = SDL3.createSpinBox({value: 5.0})
+    row2.add(ed1, {basis: 200, shrink: 0})
+    row2.add(ed2, {basis: 200, shrink: 0})
+    row2.add(spin, {basis: 140, shrink: 0})
+    root.add(row2, {basis: 40, shrink: 0})
+
+    var row3 = SDL3.createHBox({w: 700, h: 60, pad_x: 0, pad_y: 0, spacing: 0})
+    var comp = new MyBox(inner = SDL3.createEdit({text: "cmp"}))
+    row3.add(comp, {basis: 200, shrink: 0})
+    root.add(row3, {basis: 60, shrink: 0})
+
+    // ⑦⑧ 顶层命中 / 捕获：root 里的 pRoot 与 win.add 的 t1 **故意重叠**
+    //   （修复前窗口把按下广播给 root + t1 ⇒ 重叠处两边都收到 ✗）
+    var row4 = SDL3.createHBox({w: 700, h: 60, pad_x: 0, pad_y: 0, spacing: 0})
+    var pRoot = new ProbeBox(x = 0.0, y = 0.0, w = 200.0, h = 60.0)
+    row4.add(pRoot, {basis: 200, shrink: 0})
+    root.add(row4, {basis: 60, shrink: 0})
+    var t1 = new ProbeBox(x = 0.0, y = 200.0, w = 120.0, h = 60.0)
+    var t2 = new ProbeBox(x = 400.0, y = 200.0, w = 120.0, h = 60.0)
+    win.add(t1)
+    win.add(t2)
+
+    win.setRoot(root)     // 根布局 ⇒ 窗口会调 root.process（容器在这里做命中路由）
+    int wid = win.getID()
+
+    // ① 兄弟控件不互相穿透
+    win.addTimerOnce(150, func() { SDL3.testRightClickAt(wid, 250.0, 50.0) })   // 在 p2 上右击
+    win.addTimerOnce(400, func() {
+        check(p2.downs == 1, "p2 收到自己区域上的右击（" + _str(p2.downs) + "）")
+        check(p1.downs == 0, "p1 不再收到 p2 区域上的右击（实际 " + _str(p1.downs) + "）")
+    })
+    win.addTimerOnce(450, func() { SDL3.testWheelAt(wid, 100.0, 50.0, -1.0) }) // 在 p1 上滚轮
+    win.addTimerOnce(700, func() {
+        check(p1.wheels == 1, "p1 收到自己区域上的滚轮（" + _str(p1.wheels) + "）")
+        check(p2.wheels == 0, "p2 不再收到 p1 区域上的滚轮（实际 " + _str(p2.wheels) + "）")
+    })
+
+    // ② 点谁聚焦谁
+    win.addTimerOnce(750, func() {
+        ed1.focus()
+        check(ed1.is_focused(), "ed1 初始聚焦")
+    })
+    win.addTimerOnce(800, func() { SDL3.testMouseAt(wid, 100.0, 120.0, true) })   // 点 ed1
+    win.addTimerOnce(1000, func() {
+        check(ed1.is_focused(), "点 ed1 ⇒ ed1 聚焦")
+        check(not ed2.is_focused(), "点 ed1 ⇒ ed2 不聚焦")
+    })
+    win.addTimerOnce(1050, func() { SDL3.testMouseAt(wid, 300.0, 120.0, true) })  // 点 ed2
+    win.addTimerOnce(1300, func() {
+        check(ed2.is_focused(), "点 ed2 ⇒ ed2 聚焦")
+        check(not ed1.is_focused(), "点 ed2 ⇒ 原 ed1 被 blur（不再双聚焦）")
+    })
+
+    // ③ 鼠标捕获：从 p1 按下后拖到 p2 上再松开，移动/松开都应归 p1
+    win.addTimerOnce(1350, func() {
+        p1.ups = 0; p2.ups = 0; p1.moves = 0; p2.moves = 0      // 清基线（前面右击也产生过 up）
+        SDL3.testMouseAt(wid, 50.0, 50.0, true)                // 在 p1 按下
+    })
+    win.addTimerOnce(1450, func() { SDL3.testMoveAt(wid, 350.0, 50.0, 1) })        // 按住左键拖到 p2 上方
+    win.addTimerOnce(1550, func() { SDL3.testMouseAt(wid, 350.0, 50.0, false) })   // 在 p2 上方松开
+    win.addTimerOnce(1750, func() {
+        check(p1.ups == 1, "捕获：松开归按下者 p1（" + _str(p1.ups) + "）")
+        check(p2.ups == 0, "捕获：p2 没收到别人拖过来的松开（" + _str(p2.ups) + "）")
+        check(p1.moves >= 1, "捕获：拖出 p1 后仍收到移动（" + _str(p1.moves) + "）")
+        check(p2.moves >= 1, "捕获：非捕获控件仍收移动（悬停淡出，motion 不拦）")
+    })
+
+    // ④ 键盘只投焦点控件：点 ed1 后按 ↓/→，非焦点的探针控件不能收到按键
+    win.addTimerOnce(1800, func() {
+        p1.keys = 0
+        SDL3.testMouseAt(wid, 100.0, 120.0, true)
+    })
+    win.addTimerOnce(1950, func() { SDL3.testKeyDown(wid, Scancode.RIGHT) })
+    win.addTimerOnce(2150, func() {
+        check(ed1.is_focused(), "键盘：ed1 仍是焦点控件")
+        check(p1.keys == 0, "键盘：非焦点控件不再收到按键（实际 " + _str(p1.keys) + "）")
+    })
+
+    // ⑤ SpinBox 的焦点在内嵌 Edit 上
+    win.addTimerOnce(2200, func() { SDL3.testMouseAt(wid, 450.0, 120.0, true) })
+    win.addTimerOnce(2400, func() {
+        var st = spin.focus_target()
+        if st is Edit => e2 {
+            check(e2.is_focused(), "SpinBox：点进去后内嵌 Edit 聚焦")
+        }
+        check(not ed1.is_focused(), "SpinBox：原 ed1 已 blur")
+    })
+
+    // ⑥ 自定义复合控件（Focusable）⇒ 焦点落在它内嵌的 Edit 上
+    win.addTimerOnce(2450, func() { SDL3.testMouseAt(wid, 100.0, 170.0, true) })
+    win.addTimerOnce(2650, func() {
+        check(comp.inner.is_focused(), "Focusable：自定义复合控件把焦点交给内嵌 Edit")
+        check(not ed1.is_focused(), "Focusable：原 ed1 已 blur")
+    })
+
+    // ⑦ 顶层命中：t1（win.add）盖住 root 的 pRoot ⇒ 只有 t1 收到按下
+    win.addTimerOnce(2700, func() {
+        t1.downs = 0; t2.downs = 0; pRoot.downs = 0
+        SDL3.testMouseAt(wid, 50.0, 225.0, true)
+    })
+    win.addTimerOnce(2900, func() {
+        check(t1.downs == 1, "顶层：命中的 t1 收到按下（" + _str(t1.downs) + "）")
+        check(pRoot.downs == 0, "顶层：被盖住的 root 子树不再穿透（实际 " + _str(pRoot.downs) + "）")
+        check(t2.downs == 0, "顶层：未命中的 t2 不收按下")
+        SDL3.testMouseAt(wid, 50.0, 225.0, false)
+    })
+
+    // ⑧ 顶层捕获：t1 按下 ⇒ 拖到 t2 上松开仍归 t1（motion 仍广播给 t2 做悬停淡出）
+    win.addTimerOnce(2950, func() {
+        t1.moves = 0; t2.moves = 0; t1.ups = 0; t2.ups = 0
+        SDL3.testMouseAt(wid, 50.0, 225.0, true)
+    })
+    win.addTimerOnce(3050, func() { SDL3.testMoveAt(wid, 450.0, 225.0, 1) })
+    win.addTimerOnce(3150, func() { SDL3.testMouseAt(wid, 450.0, 225.0, false) })
+    win.addTimerOnce(3350, func() {
+        check(t1.ups == 1, "顶层捕获：松开归按下者 t1（" + _str(t1.ups) + "）")
+        check(t2.ups == 0, "顶层捕获：t2 没收到别人拖来的松开（" + _str(t2.ups) + "）")
+        check(t1.moves >= 1, "顶层捕获：拖出后仍收到移动")
+        check(t2.moves >= 1, "顶层捕获：非捕获者仍收移动（悬停淡出）")
+    })
+
+    // ⑨ 焦点身份：聚焦 ed1 后往链首插一个顶层按钮（列表下标整体后移），
+    //    键盘仍必须投给 ed1 —— 旧的下标实现会投给新按钮（← 不生效）
+    win.addTimerOnce(3400, func() {
+        ed1.set_text("ABCDEFGHIJ")
+        SDL3.testMouseAt(wid, 100.0, 120.0, true)
+    })
+    win.addTimerOnce(3450, func() { SDL3.testKeyDown(wid, Scancode.END) })   // 光标到末尾
+    win.addTimerOnce(3550, func() {
+        win.addButton({x: 500, y: 280, w: 80, h: 30, text: "x"})
+    })
+    win.addTimerOnce(3600, func() { SDL3.testKeyDown(wid, Scancode.BACKSPACE) })
+    win.addTimerOnce(3800, func() {
+        string txt = ed1.get_text()
+        check(ed1.is_focused(), "焦点身份：链首插入新控件后 ed1 仍是焦点")
+        check(txt == "ABCDEFGHI",
+              "焦点身份：按键仍投给 ed1（末尾退格 ⇒ " + txt + "）")
+        print(if gFail == 0 then "[RESULT] 全部通过 ✓\n" else "[RESULT] 失败 " + _str(gFail) + " 项 ✗\n")
+        SDL3.requestExit()
+    })
+    win.addTimerOnce(6000, func() { check(false, "6 秒内没跑完 ✗"); SDL3.requestExit() })
+    win.run(func(Event ev): bool { return true }, func(Renderer r) {})
+}

@@ -1,0 +1,221 @@
+// LenoSqlite 自测（内存库，不落盘）
+//
+// 跑法（仓库根目录）：
+//   build\leno.exe build\leno_module\LenoSqlite\test\test_sqlite.leno
+//   或 build\leno.exe build\leno_module\run_all_tests.leno --only LenoSqlite
+//
+// 为什么补：LenoSqlite 之前**一个测试都没有**，而它被 Aria 的服务端直接用着
+// （每 worker 一个连接）。这份覆盖：建表/插入/遍历/事务/错误/参数绑定，以及
+// 一个容易踩的点 —— **NULL 与 0/"" 必须能区分**（`columnType` 5 = NULL）。
+//
+// ⚠ 这里的 `forEach` 回调**都显式 `return true`**：跨模块调用时"无返回值"的回调
+//   不会报类型错（编译器已知缺陷），会被当作 false ⇒ 只跑第一行。
+//   见 LenoDocsSrc/site/待办与路线图.html 五-1。
+import "sqlite3" as db
+import files
+import "Result" as res
+use res.Result
+use db.Statement
+use db.Database
+
+func fail(string msg) {
+    print("[FAIL] " + msg + "\n")
+    _exit(1)
+}
+
+func eqInt(int got, int want, string tag) {
+    if got != want { fail(tag + "：得到 " + _str(got) + " 期望 " + _str(want)) }
+}
+
+func eqStr(string got, string want, string tag) {
+    if got != want { fail(tag + "：得到 [" + got + "] 期望 [" + want + "]") }
+}
+
+func eqBool(bool got, bool want, string tag) {
+    if got != want { fail(tag + "：得到 " + _str(got) + " 期望 " + _str(want)) }
+}
+
+main() {
+    // ==================== ① 内存库 ====================
+    var d = db.openMemory()
+    eqInt(if d.isOk() then 1 else 0, 1, "openMemory 成功")
+
+    // ==================== ② 建表 / 插入 / 计数 ====================
+    eqInt(d.exec("CREATE TABLE t(id INTEGER, name TEXT, score REAL)"), 0, "CREATE 返回 SQLITE_OK(0)")
+    d.exec("INSERT INTO t VALUES (1, 'a', 1.5)")
+    d.exec("INSERT INTO t VALUES (2, NULL, NULL)")
+    d.exec("INSERT INTO t VALUES (3, '', 0.0)")
+    eqInt(d.changes(), 1, "changes = 1（最后一次 INSERT）")
+    eqInt(d.lastInsertRowid(), 3, "lastInsertRowid = 3")
+
+    // ==================== ③ 遍历 ====================
+    var st = d.prepare("SELECT id, name, score FROM t ORDER BY id")
+    eqInt(if st.isOk() then 1 else 0, 1, "prepare 成功")
+    eqInt(st.columnCount(), 3, "3 列")
+    eqStr(st.columnName(0), "id", "列名 0")
+    eqStr(st.columnName(1), "name", "列名 1")
+
+    var seen = 0
+    st.forEach(func(Statement s) {
+        seen = seen + 1
+        return true                   // ← 必须
+    })
+    eqInt(seen, 3, "forEach 遍历全部 3 行")
+
+    // ==================== ④ NULL 与 0/"" 必须能区分 ====================
+    //   name 列：'a'(TEXT=3) / NULL(5) / ''(TEXT=3)
+    var st2 = d.prepare("SELECT name FROM t ORDER BY id")
+    var t1 = ""
+    st2.forEach(func(Statement s) {
+        t1 = t1 + _str(s.columnType(0)) + ","
+        return true
+    })
+    eqStr(t1, "3,5,3,", "name 列类型：TEXT / NULL / TEXT（NULL 与空串可分）")
+
+    //   score 列：1.5(FLOAT=2) / NULL(5) / 0.0(FLOAT=2)
+    var st3 = d.prepare("SELECT score FROM t ORDER BY id")
+    var t2 = ""
+    st3.forEach(func(Statement s) {
+        t2 = t2 + _str(s.columnType(0)) + ","
+        return true
+    })
+    eqStr(t2, "2,5,2,", "score 列类型：FLOAT / NULL / FLOAT（NULL 与 0.0 可分）")
+
+    // ==================== ⑤ 事务 ====================
+    d.exec("CREATE TABLE tx(a INTEGER)")
+    d.begin()
+    d.exec("INSERT INTO tx VALUES (1)")
+    d.exec("INSERT INTO tx VALUES (2)")
+    d.rollback()
+    var c1 = 0
+    var st4 = d.prepare("SELECT COUNT(*) AS n FROM tx")
+    st4.forEach(func(Statement s) { c1 = s.column_int(0); return true })
+    eqInt(c1, 0, "rollback 后表为空")
+
+    d.begin()
+    d.exec("INSERT INTO tx VALUES (1)")
+    d.commit()
+    var c2 = 0
+    var st5 = d.prepare("SELECT COUNT(*) AS n FROM tx")
+    st5.forEach(func(Statement s) { c2 = s.column_int(0); return true })
+    eqInt(c2, 1, "commit 后 1 行")
+
+    // ==================== ⑥ 错误路径（2026-11-09：execWithErr ⇒ execResult）====================
+    //   原来 `Dict{rc, err}` 要 `_str(d["err"])` 判空；现在失败有码（DB）+ SQLite 原话
+    Result[int] e = d.execResult("SELECT * FROM nonexistent_table")
+    if e.isOk() { fail("⑥ 错误 SQL 不该成功") }
+    eqInt(e.code, res.ErrCode.DB, "⑥ 错误 SQL ⇒ ErrCode.DB")
+    eqBool(e.msg.has("no such table"), true, "⑥ 错误消息里带 SQLite 原话")
+    eqInt(if e.msg.has("SELECT * FROM nonexistent_table") then 1 else 0, 1, "⑥ 消息里带被执行的 SQL")
+
+    //   成功时给受影响行数（挑 id=2 的 score，别动 ⑦ 还要用的 name='a'）
+    Result[int] e2 = d.execResult("UPDATE t SET score = 2.5 WHERE id = 2")
+    if e2.isErr() { fail("⑥ UPDATE 应成功：" + e2.errText()) }
+    eqInt(e2.val, 1, "⑥ execResult 成功时给受影响行数")
+    d.exec("UPDATE t SET score = NULL WHERE id = 2")     // 还原：⑧ 还要断言第 2 行 score 是 NULL
+
+    //   prepareResult：失败带原因（prepare 只给 isOk()==false）
+    Result[Statement] pr = d.prepareResult("SELECT * FROM no_such_table_xyz")
+    if pr.isOk() { fail("⑥ prepareResult 应失败") }
+    eqInt(pr.code, res.ErrCode.DB, "⑥ prepareResult 失败 ⇒ ErrCode.DB")
+    eqBool(pr.msg.has("no such table"), true, "⑥ prepareResult 带上原因")
+    Result[Statement] pr2 = d.prepareResult("SELECT 1")
+    if pr2.isErr() { fail("⑥ prepareResult 正常 SQL 应成功") }
+    pr2.val.finalize()
+
+    // ==================== ⑦ 参数绑定 ====================
+    var st6 = d.prepare("SELECT name FROM t WHERE id = ?")
+    eqInt(st6.bindParameterCount(), 1, "1 个占位符")
+    st6.bind_int(1, 1)                 // SQLite 参数下标**从 1 开始**
+    var nm = ""
+    st6.forEach(func(Statement s) { nm = s.column_text(0); return true })
+    eqStr(nm, "a", "bind_int 生效")
+
+    // bind_null 后读回来应该是 NULL 类型
+    var st7 = d.prepare("SELECT ? AS v")
+    st7.bind_null(1)
+    var ty = -1
+    st7.forEach(func(Statement s) { ty = s.columnType(0); return true })
+    eqInt(ty, 5, "bind_null ⇒ 读回 NULL(5)")
+
+    // ==================== ⑧ NULL 语义：column_is_null / column_value（2026-11-09，P2）====================
+    //   为什么单独测：`column_text(NULL)` 给 ""、`column_int(NULL)` 给 0 —— 那是**压平**，
+    //   "这格没值"和"这格的值就是空串/0"从此分不清（评估报告 §4.5.1 的 4 类空值哨兵之一）。
+    //   name 列：'a' / NULL / '' ；score 列：1.5 / NULL / 0.0
+    var st8 = d.prepare("SELECT id, name, score FROM t ORDER BY id")
+    Array[bool] isNullName = []
+    Array[bool] isNullScore = []
+    Array[string] names = []
+    Array[int] ids = []
+    Array[float] scores = []
+    st8.forEach(func(Statement s) {
+        isNullName.add(s.column_is_null(1))
+        isNullScore.add(s.column_is_null(2))
+        var nv = s.column_value(1)
+        if nv == null { names.add("<null>") } else { names.add(_str(nv)) }
+        ids.add(s.column_value(0) as int)
+        var sv = s.column_value(2)
+        if sv == null { scores.add(-999.0) } else { scores.add(_float(sv)) }
+        return true
+    })
+    eqInt(if isNullName[0] then 1 else 0, 0, "第 1 行 name 不是 NULL")
+    eqInt(if isNullName[1] then 1 else 0, 1, "第 2 行 name 是 NULL")
+    eqInt(if isNullName[2] then 1 else 0, 0, "第 3 行 name 不是 NULL（空串 ≠ NULL）")
+    eqStr(names[0], "a", "column_value(TEXT) ⇒ 文本")
+    eqStr(names[1], "<null>", "column_value(NULL) ⇒ null（不再伪装成空串）")
+    eqStr(names[2], "", "column_value('') ⇒ 空串，与 NULL 区分得开")
+    eqInt(ids[0], 1, "column_value(INTEGER) ⇒ int（不再是 \"1\"）")
+    eqInt(ids[2], 3, "column_value(INTEGER) 第 3 行")
+    var d0 = scores[0] - 1.5
+    if d0 < 0.0 { d0 = -d0 }
+    eqInt(if d0 < 0.000001 then 1 else 0, 1, "column_value(FLOAT) ⇒ float")
+    eqInt(if isNullScore[1] then 1 else 0, 1, "第 2 行 score 是 NULL")
+    eqInt(if scores[2] < -900.0 then 1 else 0, 0, "第 3 行 score 是 0.0（不是 NULL）")
+
+    // ---- bind(bool) 必须落库为 0/1；不支持的实参类型必须响亮（2026-12-05 压测）----
+    //   修前 `bind(any)` 没有 bool 分支 ⇒ 返回 MISMATCH(20)，而 `queryWithParams`
+    //   **忽略返回值** ⇒ 占位符保持未绑定，SQLite 按 NULL 处理 ⇒ `[true]` 静默存成 NULL ✗
+    var bst = d.prepare("INSERT INTO t VALUES (?, ?, ?)")
+    eqInt(bst.bind(1, true), 0, "bind(bool) 返回 OK（不再是 MISMATCH）")
+    bst.bind(2, "bool-row")
+    bst.bind(3, 0.0)
+    eqInt(bst.step(), 101, "bool 行插入完成")
+    bst.finalize()
+    d.queryWithParams("INSERT INTO t VALUES (?, ?, ?)", [false, "qp-row", 0.0], func(Statement s) { return true })
+
+    var bsel = d.prepare("SELECT id, name FROM t WHERE name IN ('bool-row', 'qp-row') ORDER BY name")
+    Array[int] boolIds = []
+    bsel.forEach(func(Statement s) {
+        boolIds.add(s.column_value(0) as int)
+        return true
+    })
+    eqInt(boolIds.len(), 2, "bool 两行都写进去了")
+    eqInt(boolIds[0], 1, "true ⇒ 1（不是 NULL）")
+    eqInt(boolIds[1], 0, "false ⇒ 0（不是 NULL）")
+
+    var threwBind = false
+    try {
+        d.queryWithParams("INSERT INTO t VALUES (?, ?, ?)", [[1, 2], "bad", 0.0], func(Statement s) { return true })
+    } catch eBind {
+        threwBind = true
+    }
+    eqBool(threwBind, true, "不支持的实参类型（Array）必须抛错，不能静默存 NULL")
+
+    d.close()
+
+    // ---- queryAll：同样不再压平（NULL ⇒ null，INTEGER ⇒ int）----
+    string tmpdb = "build/leno_module/LenoSqlite/test/tmp_null.db"
+    files.delete(tmpdb)
+    var d2 = db.open(tmpdb)
+    d2.exec("CREATE TABLE n(a INTEGER, b TEXT)")
+    d2.exec("INSERT INTO n VALUES (1, NULL)")
+    d2.exec("INSERT INTO n VALUES (2, '')")
+    d2.close()
+    var qrows = db.queryAll(tmpdb, "SELECT a, b FROM n ORDER BY a")
+    eqInt(qrows.len(), 2, "queryAll 读回 2 行")
+    eqInt(_int(qrows[0]["a"]), 1, "queryAll INTEGER ⇒ int")
+    eqInt(if qrows[0]["b"] == null then 1 else 0, 1, "queryAll NULL ⇒ null（旧版是空串）")
+    eqStr(_str(qrows[1]["b"]), "", "queryAll 空串仍是空串")
+    files.delete(tmpdb)
+    print("[PASS] sqlite\n")
+}

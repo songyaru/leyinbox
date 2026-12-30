@@ -1,0 +1,165 @@
+// site.leno -- 用 LenoHTTP 写的演示站（纯 Leno，零依赖）
+//
+// 跑法：
+//   build\leno.exe build\leno_module\LenoHTTP\examples\site.leno 8080
+//   然后浏览器打开 http://127.0.0.1:8080
+//
+// 覆盖：路由（GET/POST）、查询串、表单、JSON API、静态文件、404、请求计数/运行时长
+//
+// ⚠ 这个文件就是"怎么写才不啰嗦"的示范（2026-10-20 重写）：
+//   · HTML 用**原始插值字符串** `$@"..."`：属性引号写 `""`、`\` 原样、`{expr}` 插值
+//     —— 不再 `"..." + "..."` 拼接，也不用逐个写 `\"`
+//   · 取参数用 `http.query/formValue` 一行搞定
+//   · handler 直接 `return page(...)`（返回 string ⇒ 自动按 text/html）
+//   · 插值**不会自动转义** ⇒ 用户输入一律 `http.esc(...)`（或用 `http.render`）
+import dirs
+import times
+import "HTTP" as http
+
+// ---------------- 站点状态（模块级变量；handler 是普通函数，直接读） ----------------
+int gHits = 0
+int gStartMs = 0
+
+func uptime(): string {
+    int ms = _int(times.ms()) - gStartMs      // times.ms() 返回 float
+    int s = ms / 1000
+    if s < 60 { return $"{s} 秒" }
+    int m = s / 60
+    if m < 60 { return $"{m} 分 {s % 60} 秒" }
+    return $"{m / 60} 小时 {m % 60} 分"
+}
+
+// ---------------- 布局：一整块 HTML，没有任何字符串拼接 ----------------
+func page(string title, string body): string {
+    return $@"<!doctype html><html lang=""zh-CN""><head><meta charset=""utf-8"">
+<meta name=""viewport"" content=""width=device-width,initial-scale=1"">
+<title>{title} · Leno</title>
+<link rel=""stylesheet"" href=""/assets/style.css"">
+</head><body><div class=""wrap"">
+<header class=""hero""><div class=""badge"">LenoHTTP 0.2 · 纯 Leno</div>
+<h1>用 Leno 内置库写的网站</h1>
+<p class=""sub"">没有 Flask、没有 Node —— 只有 <code>sockets</code> 上的 <code>LenoHTTP</code> 和一套自己写的路由。</p></header>
+{body}
+<footer>进程内请求数 <b>{gHits}</b> · 已运行 <b>{uptime()}</b> · <code>http.stop(app)</code> 可退出</footer>
+</div></body></html>"
+}
+
+// ---------------- 路由：首页 ----------------
+func home(Dict req): string {
+    gHits = gHits + 1
+
+    var cards = $@"<div class=""card""><h3>/hello?name=你的名字</h3>
+<p>查询串解析 + HTML 转义（试试注入 <code>&lt;script&gt;</code>）</p>
+<a href=""/hello?name=Leno"">试一个 →</a></div>
+<div class=""card""><h3>/form</h3>
+<p>urlencoded 表单：提交后服务端解析并回显</p><a href=""/form"">打开表单 →</a></div>
+<div class=""card""><h3>/api/stats</h3>
+<p>JSON 接口：运行时长 / 请求数 / 语言信息</p><a href=""/api/stats"">看 JSON →</a></div>
+<div class=""card""><h3>/assets/style.css</h3>
+<p>静态文件服务：本页样式就是它（目录穿越已拦）</p><a href=""/assets/style.css"">看 CSS →</a></div>"
+
+    return page("首页", $@"<main><section class=""grid"">{cards}</section>
+<section class=""card wide""><h3>这个站是怎么跑起来的</h3>
+<pre>var app = http.newApp()
+http.get(app, '/', home)
+http.post(app, '/form', submit)
+http.static(app, '/assets', dirs.join(dirs.script_dir(), 'assets'))
+http.serve(app, '127.0.0.1', 8080)</pre>
+<p class=""muted"">单线程顺序处理 · keep-alive 单连接最多 100 请求 ·
+请求头 64KB / 请求体 8MB 上限</p></section></main>")
+}
+
+// ---------------- 路由：查询串 ----------------
+func hello(Dict req): string {
+    gHits = gHits + 1
+    var name = http.query(req, "name", "（没给 name）")
+    return page("hello", $@"<main><section class=""card wide""><h3>/hello</h3>
+<p>你传的 <code>name</code> 是：</p>
+<p class=""echo"">{http.esc(name)}</p>
+<p class=""muted"">插值<b>不会</b>自动转义 ⇒ 用户输入必须 <code>http.esc(...)</code>；
+也可以改用 <code>http.render(tpl, vars)</code>（它的占位符默认转义）。</p>
+<p><a href=""/"">← 回首页</a></p></section></main>")
+}
+
+// ---------------- 路由：表单 GET ----------------
+func formPage(Dict req): string {
+    gHits = gHits + 1
+    return page("表单", $@"<main><section class=""card wide""><h3>表单（POST /form）</h3>
+<form method=""post"" action=""/form"">
+<label>昵称 <input name=""name"" value=""Leno 用户"" maxlength=""40""></label>
+<label>想说的话 <input name=""msg"" value=""你好，世界"" maxlength=""80""></label>
+<button type=""submit"">提交</button></form>
+<p class=""muted"">Content-Type: application/x-www-form-urlencoded</p>
+</section></main>")
+}
+
+// ---------------- 路由：表单 POST ----------------
+func submit(Dict req): string {
+    gHits = gHits + 1
+    var name = http.formValue(req, "name", "")
+    var msg = http.formValue(req, "msg", "")
+    var bodyLen = (req["body"] as string).byte_len()
+    return page("表单结果", $@"<main><section class=""card wide""><h3>服务端收到了</h3>
+<table class=""kv""><tr><th>name</th><td>{http.esc(name)}</td></tr>
+<tr><th>msg</th><td>{http.esc(msg)}</td></tr>
+<tr><th>Content-Length</th><td>{bodyLen} 字节</td></tr>
+</table><p><a href=""/form"">← 再填一次</a> · <a href=""/"">回首页</a></p>
+</section></main>")
+}
+
+// ---------------- 路由：JSON ----------------
+func apiStats(Dict req): Dict {
+    gHits = gHits + 1
+    Dict info = {
+        uptimeMs: _int(times.ms()) - gStartMs,
+        hits: gHits,
+        now: times.format(times.now(), "%Y-%m-%d %H:%M:%S"),
+        runtime: "LenoLang 自举编译器 + 本仓 LenoHTTP",
+        nativeDeps: "无（纯 Leno）"
+    }
+    return http.json(info)
+}
+
+// ---------------- 兜底 ----------------
+func notFoundPage(Dict req): Dict {
+    gHits = gHits + 1
+    var path = req["path"] as string
+    return http.status(404, page("404", $@"<main><section class=""card wide""><h3>404</h3>
+<p>没有这个地址：<code>{http.esc(path)}</code></p>
+<p><a href=""/"">回首页</a></p></section></main>"))
+}
+
+// ---------------- main ----------------
+main() {
+    var args = _args()
+    int port = 8080
+    if args.len() > 0 {
+        var p = _str(args[0]).trim()
+        if p != "" { port = _int(p) }
+    }
+
+    gStartMs = _int(times.ms())
+
+    var app = http.newApp()
+    http.get(app, "/", home)
+    http.get(app, "/hello", hello)
+    http.get(app, "/form", formPage)
+    http.post(app, "/form", submit)
+    http.get(app, "/api/stats", apiStats)
+
+    // 静态目录：本文件同级的 assets/
+    string assets = dirs.join(dirs.script_dir(), "assets")
+    if not dirs.exists(assets) { dirs.mkdir_p(assets) }
+    http.static(app, "/assets", assets)
+
+    var clock = times.format(times.now(), "%H:%M:%S")
+    print($"[{clock}] Leno 演示站启动：")
+    print($"  http://127.0.0.1:{port}/")
+    print("  （Ctrl+C 或杀掉进程退出）")
+
+    var r = http.serve(app, "127.0.0.1", port)
+    if not (r["ok"] as bool) {
+        var err = r["err"] as string
+        print($"启动失败：{err}")
+    }
+}

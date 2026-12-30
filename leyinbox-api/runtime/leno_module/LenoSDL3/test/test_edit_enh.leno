@@ -1,0 +1,416 @@
+// test_edit_enh.leno —— Edit 编辑器增强回归（2026-12-06）
+//
+// 钉住这些行为（键盘走 testKeyDown 注入，断言只看文本/选区/光标，不读像素）：
+//   ① 编程式 API：get_line_count / set_cursor / select_range / get_selected_text /
+//      replace_range / insert_text / scroll_to_line
+//   ② 查找：find_next / find_prev / set_search
+//   ③ Shift + 方向 / Home / End 扩选（含反向缩回）
+//   ④ Tab / Shift+Tab 缩进（tab_size=4，soft_tabs）
+//   ⑤ 回车自动缩进（继承行首空白；行尾是 { ( [ 再加一级）
+//
+// ⚠ 键盘必须**注入后等下一帧**再断言：testKeyDown 只是把事件塞进 SDL 队列，
+//   真正处理发生在 run 的事件循环里 ⇒ 本脚本用 50ms 步进的状态机。
+//
+// 用法：build/leno.exe build/leno_module/LenoSDL3/test/test_edit_enh.leno
+import "SDL3" as SDL3
+use SDL3.(Event, Renderer, Window, Edit, Scancode)
+
+int gFail = 0
+Edit gEd
+int gWid = 0
+int gStep = 0
+
+func check(bool cond, string what) {
+    if cond { print("[PASS] " + what + "\n") }
+    else { gFail = gFail + 1; print("[FAIL] " + what + "\n") }
+}
+
+func check_eq(string got, string want, string what) {
+    check(got == want, what + "（得到 [" + got.replace("\n", "\\n") + "]，期望 [" + want.replace("\n", "\\n") + "]）")
+}
+
+func key(int sc, int mod) { SDL3.testKeyDown(gWid, sc, mod) }
+
+// 生成 n 个四行块（用于折叠 + 滚动位置回归）
+func make_blocks(int n): string {
+    var t = ""
+    int i = 0
+    while i < n {
+        t = t + "block" + _str(i) + " {\n    a" + _str(i) + "\n    b" + _str(i) + "\n}\n"
+        i = i + 1
+    }
+    return t
+}
+
+// ================= ① 编程式 API + ② 查找（不依赖键盘，一次做完）=================
+func step_api() {
+    var ed = gEd
+    // ★ 2026-12-09：多行 Edit 的 Tab 必须归自己缩进，不能被 Window 焦点链截走
+    //   （LenoIDE 代码编辑器按 Tab 没反应的实测根因；单行 Edit 仍要能 Tab 换焦点）
+    check(not ed.key_nav_enabled(), "多行 Edit 不把 Tab/Enter 交给窗口焦点链")
+    var oneLine = SDL3.createEdit({multiline: false})
+    check(oneLine.key_nav_enabled(), "单行 Edit 仍保留 Tab 换焦点 / Enter 提交")
+
+    ed.set_text("line1\nline2\nline3")
+    check(ed.get_line_count() == 3, "get_line_count = 3（" + _str(ed.get_line_count()) + "）")
+    check(ed.get_text() == "line1\nline2\nline3", "set_text / get_text 往返一致")
+
+    ed.set_cursor(1, 2)
+    check(ed.get_cursor_line() == 1 and ed.get_cursor_col() == 2,
+          "set_cursor(1,2) ⇒ (" + _str(ed.get_cursor_line()) + "," + _str(ed.get_cursor_col()) + ")")
+
+    ed.select_range(0, 0, 1, 3)
+    check_eq(ed.get_selected_text(), "line1\nlin", "select_range(0,0→1,3) 选中文本")
+
+    ed.replace_range(0, 0, 0, 5, "HEAD")
+    check_eq(ed.get_text(), "HEAD\nline2\nline3", "replace_range 替换首行")
+
+    check(ed.is_word_wrap() == false, "is_word_wrap 默认 false")
+    ed.set_word_wrap(true)
+    check(ed.is_word_wrap(), "set_word_wrap(true) 生效")
+    ed.set_word_wrap(false)
+
+    ed.set_text("alpha\nbeta\ngamma")
+    ed.set_cursor(0, 0)
+    ed.insert_text(">> ")
+    check_eq(ed.get_text(), ">> alpha\nbeta\ngamma", "insert_text 在光标处插入")
+    ed.scroll_to_line(2)
+    check(ed.get_scroll_y() >= 0.0, "scroll_to_line(2) 不越界（" + _str(ed.get_scroll_y()) + "）")
+
+    ed.set_text("one two one two one")
+    ed.set_cursor(0, 0)
+    check(ed.find_next("two"), "find_next(\"two\") 命中")
+    check_eq(ed.get_selected_text(), "two", "find_next 命中后选中")
+    check(ed.get_cursor_col() == 7, "find_next 光标到命中末尾（" + _str(ed.get_cursor_col()) + "）")
+    check(ed.find_next("two"), "find_next 第二次命中")
+    check(ed.get_cursor_col() == 15, "第二次命中在 15 列（" + _str(ed.get_cursor_col()) + "）")
+    check(ed.find_next("zzz") == false, "find_next 未命中返回 false")
+    check(ed.find_prev("one"), "find_prev(\"one\") 命中")
+    // 回绕（按行扫版本）
+    ed.set_text("aa\nbb\naa")
+    ed.set_cursor(2, 2)
+    check(ed.find_next("aa"), "find_next 到文件末尾回绕")
+    check(ed.get_cursor_line() == 0, "回绕命中第 1 行（" + _str(ed.get_cursor_line()) + "）")
+    ed.set_cursor(0, 0)
+    check(ed.find_prev("aa"), "find_prev 到文件开头回绕")
+    check(ed.get_cursor_line() == 2, "回绕命中最后一行（" + _str(ed.get_cursor_line()) + "）")
+    ed.set_search("two")
+    check(true, "set_search 不崩（渲染层每帧自取）")
+    ed.set_search("")
+
+    // 全文替换（按行 O(全文)）
+    ed.set_text("abab\nab\n")
+    int nrep = ed.replace_all_text("ab", "X")
+    check(nrep == 3, "replace_all_text 命中 3 处（" + _str(nrep) + "）")
+    check_eq(ed.get_text(), "XX\nX\n", "replace_all_text 结果正确")
+    check(ed.replace_all_text("zzz", "!") == 0, "replace_all_text 无命中返回 0")
+
+    // 折叠（★ 2026-12-06，indentation 模型）
+    ed.set_text("main()\n{\n    a\n    b\n}\nx")
+    check(ed.is_foldable(1), "缩进折叠：{ 行可折叠")
+    check(ed.get_fold_end(1) == 3, "折叠区间到块尾（" + _str(ed.get_fold_end(1)) + "）")
+    check(not ed.is_foldable(0), "main() 行不可折叠（下一行没有更深）")
+    ed.set_cursor(2, 0)
+    ed.fold_line(1)
+    check(ed.is_folded(1), "fold_line 生效")
+    check(ed.get_cursor_line() == 1, "光标从折叠区提到折叠行（" + _str(ed.get_cursor_line()) + "）")
+    ed.unfold_line(1)
+    check(not ed.is_folded(1), "unfold_line 生效")
+    ed.fold_all()
+    check(ed.is_folded(1), "fold_all 折叠了外层")
+    ed.unfold_all()
+    check(not ed.is_folded(1), "unfold_all 全展开")
+    ed.set_fold_arrows(true)
+    check(ed.is_fold_arrows(), "set_fold_arrows(true)")
+    // 保持开启：后面的折角悬停用例要用
+
+    // 括号匹配 + 跳配对（★ 2026-12-06）
+    ed.set_text("foo(a, [b, c])")
+    ed.set_cursor(0, 3)
+    check(ed.jump_to_match(), "括号匹配：从 ( 跳配对")
+    check(ed.get_cursor_col() == 14, "跳到配对的 ) 右侧（" + _str(ed.get_cursor_col()) + "）")
+    check(ed.jump_to_match(), "从 ) 跳回")
+    check(ed.get_cursor_col() == 4, "跳回 ( 右侧（" + _str(ed.get_cursor_col()) + "）")
+    ed.set_cursor(2, 0)
+    check(not ed.jump_to_match(), "光标不在括号旁时跳配对返回 false")
+
+    // 括号深度（配对着色用）
+    ed.set_text("a {\n  b\n}")
+    check(ed.get_bracket_depth(0) == 0, "首行深度 0（" + _str(ed.get_bracket_depth(0)) + "）")
+    check(ed.get_bracket_depth(1) == 1, "块内深度 1（" + _str(ed.get_bracket_depth(1)) + "）")
+    check(ed.get_bracket_depth(2) == 1, "闭括号行仍是 1（" + _str(ed.get_bracket_depth(2)) + "）")
+    ed.set_text("a ((b)\nc)")
+    check(ed.get_bracket_depth(1) == 1, "嵌套未闭合跨行（" + _str(ed.get_bracket_depth(1)) + "）")
+
+    // 撤销分组（★ 2026-12-06，设计器一次改 x/y 两个属性要算一条历史）
+    ed.set_text("abc")
+    ed.begin_undo_group()
+    ed.replace_range(0, 0, 0, 0, "X")
+    ed.replace_range(0, 3, 0, 3, "Y")
+    ed.end_undo_group()
+    check_eq(ed.get_text(), "XabYc", "分组编辑：两处替换都生效")
+    ed.do_undo()
+    check_eq(ed.get_text(), "abc", "分组编辑：一次 Ctrl+Z 全部回退")
+
+    // 折叠后的滚动位置（★ 用户实测：折一下就跑到文件末尾）
+    ed.set_text(make_blocks(60))
+    ed.scroll_to_line(200)
+    float sy0 = ed.get_scroll_y()
+    ed.fold_line(8)                       // 视口上方的一个块
+    float sy1 = ed.get_scroll_y()
+    check(sy1 < sy0 and (sy0 - sy1) < 3.0 * ed.get_line_height(),
+          "折叠上方块后视图锚定（" + _str(sy0) + "→" + _str(sy1) + "）")
+    ed.fold_all()
+    check(ed.get_scroll_y() <= ed.get_max_scroll_y() + 1.0,
+          "全部折叠后 scrollY 不超过新内容高（" + _str(ed.get_scroll_y())
+          + "/" + _str(ed.get_max_scroll_y()) + "）")
+    ed.unfold_all()
+}
+
+// ③ Shift 扩选：准备
+func step_shift_begin() {
+    gEd.set_text("abcdef")
+    gEd.set_cursor(0, 2)
+    key(Scancode.RIGHT, 1)
+}
+
+func step_shift_1() {
+    check_eq(gEd.get_selected_text(), "c", "Shift+Right 选中 c")
+    key(Scancode.RIGHT, 1)
+}
+
+func step_shift_2() {
+    check_eq(gEd.get_selected_text(), "cd", "再 Shift+Right 选中 cd")
+    key(Scancode.LEFT, 1)
+}
+
+func step_shift_3() {
+    check_eq(gEd.get_selected_text(), "c", "Shift+Left 反向缩回到 c")
+    key(Scancode.END, 1)
+}
+
+func step_shift_4() {
+    check_eq(gEd.get_selected_text(), "cdef", "Shift+End 选到行尾")
+    key(Scancode.HOME, 1)
+}
+
+func step_shift_5() {
+    // 锚点固定在 2 ⇒ Shift+Home 把光标移到 0，选区变成 0~2（"ab"），这是标准编辑器语义
+    check_eq(gEd.get_selected_text(), "ab", "Shift+Home 从锚点反向扩到行首")
+    key(Scancode.RIGHT, 0)
+}
+
+// ④ Tab / Shift+Tab
+func step_shift_6() {
+    check_eq(gEd.get_selected_text(), "", "无 Shift 的方向键清掉选区")
+    gEd.set_text("ab")
+    gEd.set_cursor(0, 2)
+    key(Scancode.TAB, 0)
+}
+
+func step_tab_1() {
+    check_eq(gEd.get_text(), "ab  ", "Tab 补到下一个制表位（col2 ⇒ +2 空格）")
+    check(gEd.get_cursor_col() == 4, "Tab 后光标在 4（" + _str(gEd.get_cursor_col()) + "）")
+    gEd.set_text("    ab")
+    gEd.set_cursor(0, 6)
+    key(Scancode.TAB, 1)
+}
+
+func step_tab_2() {
+    check_eq(gEd.get_text(), "ab", "Shift+Tab 单行反缩进一级")
+    check(gEd.get_cursor_col() == 2, "反缩进后光标跟随（" + _str(gEd.get_cursor_col()) + "）")
+    gEd.set_text("aa\nbb\ncc")
+    gEd.select_range(0, 0, 2, 2)
+    key(Scancode.TAB, 0)
+}
+
+func step_tab_3() {
+    check_eq(gEd.get_text(), "    aa\n    bb\n    cc", "跨行 Tab 整块缩进 4 空格")
+    key(Scancode.TAB, 1)
+}
+
+// ⑤ 回车自动缩进
+func step_tab_4() {
+    check_eq(gEd.get_text(), "aa\nbb\ncc", "跨行 Shift+Tab 整块反缩进")
+    gEd.set_text("    foo")
+    gEd.set_cursor(0, 7)
+    key(Scancode.RETURN, 0)
+}
+
+func step_ret_1() {
+    check_eq(gEd.get_text(), "    foo\n    ", "回车继承 4 空格缩进")
+    check(gEd.get_cursor_col() == 4, "新行光标在缩进后（" + _str(gEd.get_cursor_col()) + "）")
+    gEd.set_text("if x {")
+    gEd.set_cursor(0, 6)
+    key(Scancode.RETURN, 0)
+}
+
+func step_ret_2() {
+    check_eq(gEd.get_text(), "if x {\n    ", "行尾 { ⇒ 新行再加一级缩进")
+    gEd.set_text("abc")
+    gEd.set_cursor(0, 3)
+    key(Scancode.RETURN, 0)
+}
+
+func step_ret_3() {
+    check_eq(gEd.get_text(), "abc\n", "无缩进行回车不凭空加空格")
+    // 折叠后方向键按**显示行**走（跳过被折掉的行）
+    gEd.set_text("main()\n{\n    a\n    b\n}\nx")
+    gEd.set_cursor(1, 0)
+    gEd.fold_line(1)
+    key(Scancode.DOWN, 0)
+}
+
+func step_fold_1() {
+    check(gEd.get_cursor_line() == 4,
+          "折叠后 DOWN 跳过隐藏行，落到 } 行（" + _str(gEd.get_cursor_line()) + "）")
+    gEd.unfold_all()
+    // 折角上的悬停光标：x 取"折角中心"（编辑器 x=0 + pad 8 + gutter - 9），y 取第 2 行行中
+    float cx0 = 8.0 + gEd.get_gutter_w() - 9.0
+    float cy0 = 8.0 + gEd.get_line_height() * 1.5
+    SDL3.testMoveAt(gWid, cx0, cy0)
+}
+
+func step_hover_1() {
+    int cur = SDL3.testLastAppliedCursor()
+    check(cur == 11, "折角上悬停 → 手型光标（" + _str(cur) + "）")
+    SDL3.testMoveAt(gWid, 200.0, 45.0)
+}
+
+func step_hover_2() {
+    int cur = SDL3.testLastAppliedCursor()
+    check(cur == 1, "正文上悬停 → I 型光标（" + _str(cur) + "）")
+}
+
+// ---- 按词操作（Ctrl+←/→、Ctrl+Backspace）+ 三击选行 ----
+func step_word_1() {
+    gEd.set_text("alpha beta gamma")
+    gEd.set_cursor(0, 0)
+    key(Scancode.RIGHT, 64)          // Ctrl+→
+}
+
+func step_word_2() {
+    check(gEd.get_cursor_col() == 5, "Ctrl+→ 到 alpha 末尾（" + _str(gEd.get_cursor_col()) + "）")
+    key(Scancode.RIGHT, 64)
+}
+
+func step_word_3() {
+    check(gEd.get_cursor_col() == 10, "Ctrl+→ 到 beta 末尾（" + _str(gEd.get_cursor_col()) + "）")
+    key(Scancode.BACKSPACE, 64)      // Ctrl+Backspace
+}
+
+func step_click_1() {
+    check_eq(gEd.get_text(), "alpha  gamma", "Ctrl+Backspace 按词删掉 beta")
+    gEd.set_text("aaa\nbbb\nccc")
+    gEd.set_cursor(0, 0)
+    SDL3.testClickAt(gWid, 120.0, 8.0 + gEd.get_line_height() * 1.5)
+}
+
+func step_click_2() { SDL3.testClickAt(gWid, 120.0, 8.0 + gEd.get_line_height() * 1.5) }
+func step_click_3() { SDL3.testClickAt(gWid, 120.0, 8.0 + gEd.get_line_height() * 1.5) }
+
+func step_click_4() {
+    check_eq(gEd.get_selected_text(), "bbb\n", "三击选中整行（含换行）")
+    // ---- 行操作 ----
+    gEd.set_text("a\nb\nc")
+    gEd.set_cursor(1, 0)
+    key(Scancode.UP, 256)                // Alt+↑
+}
+
+func step_line_1() {
+    check_eq(gEd.get_text(), "b\na\nc", "Alt+↑ 上移当前行")
+    check(gEd.get_cursor_line() == 0, "光标跟着上移（" + _str(gEd.get_cursor_line()) + "）")
+    gEd.set_text("x\ny")
+    gEd.set_cursor(0, 0)
+    key(Scancode.DOWN, 257)              // Shift+Alt+↓
+}
+
+func step_line_2() {
+    check_eq(gEd.get_text(), "x\nx\ny", "Shift+Alt+↓ 复制当前行")
+    gEd.set_text("x\ny")
+    gEd.select_range(0, 0, 1, 1)
+    key(Scancode.SLASH, 64)              // Ctrl+/
+}
+
+func step_line_3() {
+    check_eq(gEd.get_text(), "// x\n// y", "Ctrl+/ 整块加行注释")
+    key(Scancode.SLASH, 64)
+}
+
+func step_line_4() {
+    check_eq(gEd.get_text(), "x\ny", "Ctrl+/ 再按一次取消注释")
+    gEd.set_text("    a")
+    gEd.set_cursor(0, 4)
+    key(Scancode.LEFTBRACKET, 64)        // Ctrl+[
+}
+
+func step_line_5() {
+    check_eq(gEd.get_text(), "a", "Ctrl+[ 反缩进")
+}
+
+func finish() {
+    string sum = if gFail == 0 then "全部通过" else _str(gFail) + " 项失败"
+    print("\n===== " + sum + " =====\n")
+    _exit(if gFail == 0 then 0 else 1)
+}
+
+main() {
+    if not SDL3.initVideo() {
+        print("[FAIL] initVideo 失败\n")
+        return
+    }
+    var win = SDL3.createWindow({title: "edit enh test", w: 800, h: 500})
+    if not win.ok { print("[FAIL] 建窗口失败\n"); return }
+    gWid = win.getID()
+
+    gEd = SDL3.createEdit({
+        x: 0, y: 0, w: 500, h: 300,
+        multiline: true,
+        font_size: 15.0,
+        tab_size: 4, soft_tabs: true,
+        auto_indent: true, auto_pairs: true,
+        current_line: true, indent_guides: true, fold_arrows: true,
+        line_numbers: true
+    })
+    win.add(gEd)
+    gEd.focus()
+
+    win.addTimer(40, func() {
+        gStep = gStep + 1
+        if gStep == 2 { step_api() }
+        eif gStep == 3 { step_shift_begin() }
+        eif gStep == 4 { step_shift_1() }
+        eif gStep == 5 { step_shift_2() }
+        eif gStep == 6 { step_shift_3() }
+        eif gStep == 7 { step_shift_4() }
+        eif gStep == 8 { step_shift_5() }
+        eif gStep == 9 { step_shift_6() }
+        eif gStep == 10 { step_tab_1() }
+        eif gStep == 11 { step_tab_2() }
+        eif gStep == 12 { step_tab_3() }
+        eif gStep == 13 { step_tab_4() }
+        eif gStep == 14 { step_ret_1() }
+        eif gStep == 15 { step_ret_2() }
+        eif gStep == 16 { step_ret_3() }
+        eif gStep == 17 { step_fold_1() }
+        eif gStep == 18 { step_hover_1() }
+        eif gStep == 19 { step_hover_2() }
+        eif gStep == 20 { step_word_1() }
+        eif gStep == 21 { step_word_2() }
+        eif gStep == 22 { step_word_3() }
+        eif gStep == 23 { step_click_1() }
+        eif gStep == 24 { step_click_2() }
+        eif gStep == 25 { step_click_3() }
+        eif gStep == 26 { step_click_4() }
+        eif gStep == 27 { step_line_1() }
+        eif gStep == 28 { step_line_2() }
+        eif gStep == 29 { step_line_3() }
+        eif gStep == 30 { step_line_4() }
+        eif gStep == 31 { step_line_5() }
+        eif gStep == 32 { finish() }
+    })
+    win.run(
+        func(Event e): bool { return true },
+        func(Renderer r) { r.clearColor(#202020FF) }
+    )
+}

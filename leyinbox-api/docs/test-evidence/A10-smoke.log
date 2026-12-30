@@ -1,0 +1,20 @@
+smoke → http://127.0.0.1:18080
+  ✓ GET  /api/health
+  ✓ GET  /api/search?q=晴天&source=kuwo  (ref=kuwo:228908)
+  ✓ GET  /api/song?ref=…  (code=200)
+  ✓ GET  /api/lyric?ref=…  (code=200)
+  ✓ POST /api/download  (task=t12301620256)
+  ✓ GET  /api/tasks?state=all  (code=200)
+  ✓ GET  /api/tasks/:id → done  (state=done)
+  ✓ POST /api/tasks/:id/cancel（done）→ 409 bad_state 且仍 done  (code=409)
+  ✓ GET  /api/tasks/tNoSuchTask → 404 task_not_found  (code=404)
+  ✓ POST /api/player/play → playing+pid  (pid=60832)
+  ✓ GET  /api/player/status → playing + afplay 进程在  (pid=60832)
+  ✓ POST /api/player/stop → stopped+进程退  (gone=1)
+  ✓ GET  /music/晴天 - 周杰伦.flac (Range) → 206+64KB+fLaC  (code=206 sz=65536)
+  ✓ ERR  /api/search 缺 q → 400 bad_param  (code=400)
+  ✓ ERR  /api/player/play 缓存无 ref → 404  (code=404)
+  ✓ POST /api/admin/shutdown → 服务退出  (gone=1)
+
+———— 冒烟结果：PASS=16 FAIL=0（共 16 检）————
+  服务已被第 ⑯ 检停掉 ⇒ 重起：runtime/leno app/server.leno > /tmp/lenosrv.log 2>&1 &

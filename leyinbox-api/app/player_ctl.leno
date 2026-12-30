@@ -1,0 +1,87 @@
+// player_ctl.leno — afplay 播放控制（PLAN.md §3 形态①：开发机联调/mini 接音箱时用）
+//
+// 派生方式（§8 #10）：
+//   posix_spawn 的 ffi 声明要手搭 posix_spawnattr/file_actions 两个 C struct，复杂度不小；
+//   改用等价的 shell 后台派生——`system("( afplay '文件' & echo $! > pid文件 )")`：
+//   外层 shell 立即返回（afplay 已脱管在后台），pid 落文件。system 走 ffi 调 libSystem，
+//   spike 第 3 步已证 ffi.load 系统库通路。
+// 状态/停止：pid 文件 + kill(pid, 0/15)（也在 libSystem 里）。
+//
+// 形态②（小爱侧播放）不经过这里——音箱拉 /music/ URL 自己播（PLAN §3.2）。
+
+import ffi
+import files
+import dirs
+
+// kill 与 system 都来自 libSystem（macOS）
+clib syslib {
+    i32 kill(i32 pid, i32 sig)
+    i32 system(str8 cmd)
+}
+
+// thread_local（LenoCrypto 同款修法）：worker 线程懒加载 ffi 句柄，写共享模块槽
+// 会被 VM 拒（句柄属于写它的线程堆）⇒ 每线程一份，引用计数各活各的
+thread_local var g_lib = null
+
+func slib(): syslib {
+    if g_lib == null {
+        g_lib = ffi.load("/usr/lib/libSystem.B.dylib")
+    }
+    return g_lib
+}
+
+func pidfile_of(string datadir): string { return dirs.join(datadir, "player.pid") }
+func pathfile_of(string datadir): string { return dirs.join(datadir, "player.path") }
+
+export func current_path(string datadir): string {
+    if not files.exists(pathfile_of(datadir)) { return "" }
+    try { return files.read(pathfile_of(datadir)) } catch e { return "" }
+}
+
+func read_pid(string pf): int {
+    if not files.exists(pf) { return 0 }
+    try {
+        string s = files.read(pf).trim()
+        if s == "" { return 0 }
+        return _int(s)
+    } catch e { return 0 }
+}
+
+// 播放：返回 pid（0 = 起不来）
+export func play(string path, string datadir): int {
+    string pf = pidfile_of(datadir)
+    // 单引号包裹路径（消毒后的文件名不含单引号；含空格也没事）
+    string cmd = "( afplay '" + path + "' >/dev/null 2>&1 & echo $! > '" + pf + "' )"
+    syslib l = slib()
+    int rc = l.system(cmd)
+    if rc != 0 { return 0 }
+    int pid = read_pid(pf)
+    if pid > 0 {
+        try { files.write(pathfile_of(datadir), path) } catch e {
+            print("[player] path 文件写失败: " + _str(e))
+        }
+    }
+    return pid
+}
+
+// 播放中？
+export func is_playing(string datadir): bool {
+    int pid = read_pid(pidfile_of(datadir))
+    if pid <= 0 { return false }
+    syslib l = slib()
+    return l.kill(pid, 0) == 0
+}
+
+export func current_pid(string datadir): int { return read_pid(pidfile_of(datadir)) }
+
+// 停止：SIGTERM；返回是否真的停掉了
+export func stop(string datadir): bool {
+    string pf = pidfile_of(datadir)
+    int pid = read_pid(pf)
+    if pid <= 0 { return false }
+    syslib l = slib()
+    l.kill(pid, 15)
+    try { files.delete(pf) } catch e { print("[player] pid 文件删失败: " + _str(e)) }
+    try { files.delete(pathfile_of(datadir)) } catch e { print("[player] path 文件删失败: " + _str(e)) }
+    return true
+}

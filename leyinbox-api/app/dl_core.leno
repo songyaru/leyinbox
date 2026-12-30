@@ -1,0 +1,310 @@
+// dl_core.leno — 无头下载核心（PLAN.md §4.1：dl_engine 965 行的骨架重搭）
+//
+// 与 dl_engine 的关系：
+//   · **协议逻辑照抄**（dl_one 三态循环 / name_base / find_local / 歌词分发 / 直链解析），
+//     出处 dl_engine.leno 逐段注明；
+//   · **换掉的骨架**：GUI 编排（dl_flow/dl_window）、进度五段 channel 协议（换成
+//     tasks.leno 的快照文件 + 汇流消息）、4 worker 取模分片（单任务一线程）、
+//     暂停/恢复 cmd 通道（cancel 够用）、Sys.orDefault（原生 try/catch）。
+//   · dl_engine 原件保留在 app/ 只作**测试金标夹具**与搜索编排复用，不再承担下载。
+//
+// 线程入口：`dl_run(job, ctrl, cmd)`（模块级函数 + 白名单实参，threads.start 纪律 ✓）
+//   · job  = Dict（id/ref/src/row/base/libdir/quality/lyric 全自带 ⇒ 不碰 api 的缓存）
+//   · ctrl = 汇流 Channel（进度/状态消息发这里，tasks.leno 的管理线程单点消费）
+//   · cmd  = 本任务专属命令 Channel（管理线程发 "cancel"）
+
+import strings
+import times
+import dirs
+import files
+import "WebNet" as net
+import "./songrow.leno" as srow
+import "./kuwo_core.leno" as kuwo
+import "./kuwo_lyric.leno" as kwo_lyric
+import "./netease_lyric.leno" as net_lyric
+import "./kugou_lyric.leno" as kugou_lyric
+import "./qq_lyric.leno" as qq_lyric
+import "./yinyueku_lyric.leno" as yyk_lyric
+import "./thirdparty.leno" as thirdparty
+import "./dl_engine.leno" as eng      // 只借用：preparefor / directurl / srcid（搜索编排与头表分派）
+
+use net.(Response, HttpClient)
+
+const int CHUNK = 1048576             // 1MB 分片（dl_engine 同值 ✓）
+const int MAXRETRY = 3                // 抖动重试上限（dl_engine 同值 ✓）
+
+// ==================== 小工具（照抄 dl_engine）====================
+
+// 本地文件字节数（不存在/打不开 ⇒ 0）
+func fsize(string path): int {
+    if not files.exists(path) { return 0 }
+    var f = null
+    try { f = files.open(path, "rb") } catch e { return 0 }
+    if f == null { return 0 }
+    int n = 0
+    try { n = f.len() } catch e { n = 0 }
+    f.close()
+    return n
+}
+
+// "bytes 0-1048575/26012257" 里的总长；拿不到返回 -1（dl_engine.totalfromrange 同口径 ✓）
+func totalfromrange(string cr): int {
+    if cr == "" { return -1 }
+    int slash = strings.find(cr, "/")
+    if slash < 0 { return -1 }
+    string tail = cr.slice(slash + 1, cr.len()).trim()
+    if tail == "" or tail == "*" { return -1 }
+    for tail.byte_len() to i {
+        var b = tail.byte(i)
+        if b is int {
+            if b < 48 or b > 57 { return -1 }
+        }
+    }
+    return _int(tail)
+}
+
+// 取消命令：本任务 cmd 通道里只有 "cancel"（pause/resume 退役，PLAN §4.1）
+func waitcmd(any cmd): string {
+    if cmd is Channel {
+        var c = cmd
+        var m = c.try_receive()
+        if m == null { return "" }
+        return _str(m)
+    }
+    return ""
+}
+
+func is_lyric_name(string s): bool {
+    return s.ends_with(".lrc") or s.ends_with(".lrcx")
+}
+
+// 安全基名（PLAN §5.1：只做 name_artist 顺序；name/artist 原口径保 " - " 分隔 ✓）
+func name_base(string name, string artist): string {
+    return kuwo.sanitizefilename(name + " - " + artist)
+}
+
+// 非阻塞投递（通道满/关 ⇒ 丢一帧无所谓，进度丢一帧下帧就来 ✓）
+func sendmsg(any ch, Array[string] msg) {
+    if ch is Channel {
+        var c = ch
+        c.try_send(msg)
+    }
+}
+
+// ==================== ① 单首下载：dl_one 三态循环（dl_engine.leno:567-628 照抄）====================
+// 200 ⇒ 整体覆盖一次完成；416 ⇒ 完成（got==0 时重试一次）；206 ⇒ 追加写 + Content-Range
+// 取总长；其它/5xx ⇒ 重试 ≤3；结束判据：已知总长 got>=total / 未知总长短包即结束 /
+// 已知总长提前截断 = 断流重试。取消检查在每片之间。
+export func dl_one(HttpClient client, string link, string outpath, any ch, string id, any cmd): int {
+    int got = fsize(outpath)
+    int total = -1
+    int retries = 0
+    while true {
+        if waitcmd(cmd) == "cancel" { return -2 }
+        int end = got + CHUNK - 1
+        client.replaceHeaders(["Range: bytes=" + _str(got) + "-" + _str(end)])
+        Response r = client.get(link)
+        if r.statusCode == 200 {
+            files.write(outpath, r.rawBody())
+            int n = fsize(outpath)
+            sendmsg(ch, ["progress", id, _str(n), _str(n), outpath])
+            return n
+        }
+        if r.statusCode == 416 {
+            if got > 0 { return got }
+            retries = retries + 1
+            if retries > 1 { return -1 }
+            continue
+        }
+        if r.statusCode != 206 {
+            retries = retries + 1
+            if retries > MAXRETRY { return -1 }
+            continue
+        }
+        string raw = r.rawBody()
+        int blen = raw.byte_len()
+        if blen == 0 {
+            if got > 0 { return got }
+            return -1
+        }
+        if got == 0 {
+            files.write(outpath, raw)
+        } else {
+            var f = files.open(outpath, "ab")
+            defer f.close()
+            f.write(raw)
+        }
+        got = fsize(outpath)
+        int t = totalfromrange(r.getHeader("content-range"))
+        if t > 0 { total = t }
+        sendmsg(ch, ["progress", id, _str(got), _str(total), outpath])
+        retries = 0
+        if total > 0 {
+            if got >= total { return got }
+            if blen < CHUNK {
+                retries = retries + 1
+                if retries > MAXRETRY { return -1 }
+                continue
+            }
+        } else {
+            if blen < CHUNK { return got }
+        }
+    }
+}
+
+// ==================== ② 本地去重（dl_engine.find_local 同判据）====================
+// 前缀匹配 base + 非 .lrc + 文件真在 ⇒ 完整路径；`@` 开头（半截文件）不算。
+export func find_local(string outdir, string base): string {
+    if not dirs.exists(outdir) { return "" }
+    if base == "" { return "" }
+    var names = dirs.listdir(outdir)
+    for names to nm {
+        string s = _str(nm)
+        if s.slice(0, 0) == "@" { continue }
+        if s.len() > base.len() + 1 {
+            if s.take(0, base.len()) == base {
+                if not is_lyric_name(s) {
+                    string full = dirs.join(outdir, s)
+                    if files.exists(full) { return full }
+                }
+            }
+        }
+    }
+    return ""
+}
+
+// ==================== ③ 直链解析（官方三级链 → 第三方兜底）====================
+func resolve_link(HttpClient client, Array[string] row): string {
+    string src = eng.srcid(row)
+    string id = srow.rowid(row)
+    // 搜索期第三方已取回的直链优先（PLAN §5.4：网易游客配额在搜索时用掉 ⇒ 必须优先）
+    string link = srow.rowurl(row)
+    if link != "" { return link }
+    try { link = eng.directurl(client, src, id) } catch e { link = "" }
+    if link == "" {
+        try {
+            var t = thirdparty.resolve(client, src, id)
+            if t.len() > 0 { link = t[0] }
+        } catch e { link = "" }
+    }
+    return link
+}
+
+// ==================== ④ 歌词落盘（dl_engine.savelyricsafe 同款分发，成败无关）====================
+func savelyric_safe(Array[string] row, string lrcout, string src): int {
+    int n = 0
+    try {
+        if src == "kugou" {
+            n = kugou_lyric.savelyric_by(row, lrcout)
+        } else if src == "netease" {
+            n = net_lyric.savelyric(rowid_safe(row), lrcout)
+        } else if src == "qq" {
+            n = qq_lyric.savelyric(rowid_safe(row), lrcout)
+        } else if src == "yinyueku" {
+            n = yyk_lyric.savelyric(rowid_safe(row), lrcout)
+        } else {
+            n = kwo_lyric.savelyric_mode(rowid_safe(row), lrcout, "both")
+        }
+    } catch e {
+        n = 0
+    }
+    return n
+}
+
+func rowid_safe(Array[string] row): string { return srow.rowid(row) }
+
+// ==================== ⑤ 下载线程入口（threads.start 纪律：模块级函数）====================
+// job 契约（tasks.leno 灌好）：
+//   id / ref / src / base / libdir / lyric(bool) / row(Array[string])
+// 消息协议（发 ctrl，Array[string]）：
+//   ["state", id, state, path]        状态变更（downloading/done/failed/cancelled）
+//   ["progress", id, got, total, path] 进度（dl_one 直发）
+//   ["lyric", id, bytes, path]         歌词落盘结果（0 = 没歌词）
+export func dl_run(any jobv, any ctrlv, any cmdv) {
+    if not (jobv is Dict) { return }
+    Dict job = jobv as Dict
+    string id = _str(job.get("id", ""))
+    string src = _str(job.get("src", ""))
+    string base = _str(job.get("base", ""))
+    string libdir = _str(job.get("libdir", ""))
+    bool wantlyric = job.get("lyric", true) as bool
+    Array[string] row = job.get("row", []) as Array[string]
+
+    var ctrl = ctrlv
+    var cmd = cmdv
+
+    // 目录必须先建（write 到不存在的目录会抛异常，dl_engine B2 同款坑 ✓）
+    if not dirs.exists(libdir) {
+        try { dirs.mkdir_p(libdir) } catch e {
+            sendmsg(ctrl, ["state", id, "failed", "无法创建目录 " + libdir])
+            return
+        }
+    }
+
+    // 每任务自带 HttpClient（客户端非线程安全，dl_engine 同款纪律 ✓）
+    HttpClient client = net.createClient()
+    if not client.isOk() {
+        sendmsg(ctrl, ["state", id, "failed", "网络客户端初始化失败"])
+        return
+    }
+    defer client.close()
+    client.setUserAgent(kuwo.useragent())
+    eng.preparefor(client, src)
+    client.setTimeout(30000)
+    client.setSSLVerify(false, false)
+
+    // find_local 去重：库里已有 ⇒ 直接 done（零网络传输）
+    string local = find_local(libdir, base)
+    if local != "" {
+        sendmsg(ctrl, ["state", id, "done", local])
+        sendmsg(ctrl, ["progress", id, _str(fsize(local)), _str(fsize(local)), local])
+        return
+    }
+
+    // 解析直链
+    sendmsg(ctrl, ["state", id, "resolving", ""])
+    string link = resolve_link(client, row)
+    if link == "" {
+        sendmsg(ctrl, ["state", id, "failed", "官方与第三方取链都失败"])
+        return
+    }
+
+    // 落盘名按**直链后缀**校正（比列表宣传的档位可信 ✓）；半截文件带 @ 前缀
+    string realext = kuwo.extfromurl(link)
+    if realext == "" { realext = srow.rowext(row) }
+    if realext == "" { realext = "flac" }
+    string finalpath = libdir + "/" + base + "." + realext
+    string outpath = libdir + "/@" + base + "." + realext
+    if fsize(outpath) <= 0 and fsize(finalpath) > 0 { outpath = finalpath }
+
+    sendmsg(ctrl, ["state", id, "downloading", outpath])
+    int got = -1
+    try { got = dl_one(client, link, outpath, ctrl, id, cmd) } catch e { got = -1 }
+
+    if got > 0 {
+        // 下完 ⇒ 去掉 @ 前缀（改名失败就留 @ 名并如实回传，不硬来 ✓）
+        string realpath = outpath
+        if outpath != finalpath {
+            try {
+                if files.exists(finalpath) { files.delete(finalpath) }
+                dirs.rename(outpath, finalpath)
+                realpath = finalpath
+            } catch e {
+                realpath = outpath
+            }
+        }
+        sendmsg(ctrl, ["state", id, "done", realpath])
+        sendmsg(ctrl, ["progress", id, _str(got), _str(got), realpath])
+
+        // 歌词随下载落盘（成败无关：直链失效时歌词往往还拿得到 ✓）
+        if wantlyric {
+            string lrcout = libdir + "/" + base + ".lrc"
+            int lb = savelyric_safe(row, lrcout, src)
+            if lb > 0 { sendmsg(ctrl, ["lyric", id, _str(lb), lrcout]) }
+        }
+    } else if got == -2 {
+        sendmsg(ctrl, ["state", id, "cancelled", outpath])
+    } else {
+        sendmsg(ctrl, ["state", id, "failed", "下载失败（网络中断或直链失效）"])
+    }
+}

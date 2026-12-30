@@ -1,0 +1,447 @@
+// library_dirs.leno — 本地目录曲库（S1 多目录基建）
+//
+// 计划出处：docs/feature-plan.md v2 §2.1/§2.2/§3-S1
+//
+// 职责：
+//   · data/library_dirs.json 的加载/保存/增删/校验（realpath 归一去重）
+//   · 模块级 g_dirs 注册表（key=d1/d2… ⇒ 绝对路径）
+//     —— 与 g_cache 同款「家庭单用户兜着」模式：读多写极少，写路径只走
+//     dirs 端点单点，不新增锁、不扩 RMW 热点（PLAN §6 坑位 5）
+//   · 目录扫描（递归、跳隐藏、audioExts 白名单、hasLrc sidecar 探测）
+//
+// 边界：
+//   · 主库（library_dir）不算 d 目录——key="main" 由 api.leno 的 handler 侧
+//     直接给 g_library，本模块只管用户登记的目录。
+//   · library_dirs.json 缺失 ⇒ 用 config 的 library_dirs 首启种子（realpath
+//     与主库相同的跳过——`["../library"]` 初始值因此天然去重不重复）；
+//     json 存在 ⇒ json 是唯一真相，种子忽略。
+//   · symlink 逃逸：登记时 realpath 归一一次（shell `cd <p> && pwd -P` 经
+//     system()，输出走临时文件取回）；归一失败回退原值（局域网单用户，文档化）。
+//
+// LenoLang 坑位对照：
+//   · times 无标量写（本模块无 g_seq 类热点）
+//   · Dict 首写冻结：g_dirs 用 Array[Dict[string, any]]，行 Dict 一律字面量
+//     一次构造或 keys 遍历拷贝（public_dir 照 public_task 写法）
+//   · system() 单引号包裹路径，内嵌 ' 转义 '\\''
+
+import times
+import strings
+import dirs
+import files
+import ffi
+import jsons
+
+// ==================== 模块状态 ====================
+string g_data = "../data"          // init 灌绝对路径
+string g_main = ""                 // 主库 realpath（种子/登记去重用）
+Array[Dict[string, any]] g_dirs = []
+int g_loaded = 0                   // init 跑过没（幂等哨兵）
+string g_dl_path = ""              // 下载目录指针（download_dir.json 真相；空 = 主库）
+string g_dl_key = "main"           // 指针目录的 /media 键（空指针 ⇒ "main"）
+
+// system() 走 libSystem（api.leno selfsys 同通路）
+clib ldirs_sys {
+    i32 system(str8 cmd)
+}
+thread_local var g_ldirs_sys = null
+func sys_lib(): ldirs_sys {
+    if g_ldirs_sys == null {
+        g_ldirs_sys = ffi.load("/usr/lib/libSystem.B.dylib")
+    }
+    return g_ldirs_sys as ldirs_sys
+}
+
+// ==================== 路径工具 ====================
+
+// shell 单引号转义：' → '\''
+func sh_quote(string p): string {
+    string out = ""
+    int i = 0
+    while i < p.len() {
+        if p[i] == "'" { out = out + "'\\''" } else { out = out + p[i] }
+        i = i + 1
+    }
+    return out
+}
+
+// realpath 归一：`cd '<p>' && pwd -P > tmp` 再读回（system 不吐 stdout 的通路）
+// 失败/文件缺失 ⇒ 回退原值（去重降级但可用）
+// ⚠ 先删 tmp 再跑：`cd X && pwd -P > tmp` 在 cd 失败时**不写** tmp——
+//   残留旧值会被下一次失败调用读走（G/H 探针全报 duplicate 的实锤坑）
+export func realpath_norm(string p): string {
+    string tmp = g_data + "/.realpath.tmp"
+    if files.exists(tmp) { try { files.delete(tmp) } catch e { print("[ldirs] tmp 删失败") } }
+    string cmd = "cd '" + sh_quote(p) + "' >/dev/null 2>&1 && pwd -P > '" + tmp + "' 2>/dev/null"
+    sys_lib().system(cmd)
+    string out = ""
+    if files.exists(tmp) {
+        try { out = files.read(tmp).trim() } catch e { out = "" }
+    }
+    return out
+}
+
+// 去尾部 /（root 归一：walk/join 前统一）
+func trim_root(string p): string {
+    string s = p
+    while s.len() > 1 and s.slice(s.len() - 1, s.len() - 1) == "/" {
+        s = s.slice(0, s.len() - 2)
+    }
+    return s
+}
+
+// ==================== 扫描 ====================
+
+// 音频扩展名白名单（与客户端 audioExts 同值 7 种，PLAN §2.2）
+func is_audio(string fname): bool {
+    int dot = fname.find(".")
+    if dot < 0 { return false }
+    string ext = fname.slice(dot + 1, fname.len() - 1).to_lower()
+    if ext == "flac" or ext == "mp3" or ext == "m4a" or ext == "wav"
+        or ext == "ogg" or ext == "opus" or ext == "aac" {
+        return true
+    }
+    return false
+}
+
+// 隐藏判定：相对路径任一段以 . 开头（PLAN §2.2 扫描规则）
+// 注意只看 root 之下的相对段——登记的目录本身叫 .music 不算隐藏
+func has_hidden(string rel): bool {
+    string cur = ""
+    int i = 0
+    while i <= rel.len() {
+        if i == rel.len() or rel[i] == "/" {
+            if cur.len() > 0 and cur.slice(0, 0) == "." { return true }
+            cur = ""
+        } else {
+            cur = cur + rel[i]
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// 扫一个目录 ⇒ songs 行 {dir, name, path, size, hasLrc}
+// dirkey = "d1"…；递归、跳隐藏、白名单、合辑大文件=普通行
+export func scan_dir(string root, string dirkey): Array[Dict[string, any]] {
+    Array[Dict[string, any]] out = []
+    string r = trim_root(root)
+    if not dirs.exists(r) { return out }
+    Array[DirEntry] es = []
+    try { es = dirs.walk(r) } catch e { return out }
+    for es to e {
+        string eroot = trim_root(e.root)
+        string prefix = eroot + "/"
+        for e.files to f {
+            string full = dirs.join(eroot, f)
+            // 相对路径（判隐藏用）：eroot 剥掉 root 前缀
+            string rel = full
+            if strings.starts_with(full, prefix) {
+                rel = full.slice(prefix.len(), full.len() - 1)
+            } else if full == eroot {
+                continue
+            }
+            if has_hidden(rel) { continue }
+            if not is_audio(f) { continue }
+            var stt = dirs.stat(full)
+            // sidecar 探测：base.lrc / base.lrcx 任一存在即有词
+            string base = f
+            int dot = f.find(".")
+            if dot > 0 { base = f.slice(0, dot - 1) }
+            bool hl = files.exists(dirs.join(eroot, base + ".lrc"))
+                or files.exists(dirs.join(eroot, base + ".lrcx"))
+            Dict[string, any] row = {dir: dirkey, name: f, path: full,
+                                     size: stt.size, hasLrc: hl}
+            out.add(row)
+        }
+    }
+    return out
+}
+
+// ==================== json 持久化 ====================
+
+func dirs_file(): string { return g_data + "/library_dirs.json" }
+
+// 读盘 → g_dirs（坏文件/缺失 ⇒ 空表不炸）
+func load_json() {
+    g_dirs = []
+    string p = dirs_file()
+    if not files.exists(p) { return }
+    try {
+        var arr = jsons.decode(files.read(p))
+        if arr is Array {
+            for arr to it {
+                var d = it as Dict[string, any]
+                if d == null { continue }
+                string key = _str(d.get("key", ""))
+                string path = _str(d.get("path", ""))
+                if key == "" or path == "" { continue }
+                g_dirs.add({key: key, path: path,
+                            addedAt: _str(d.get("addedAt", "")),
+                            count: _int(d.get("count", 0))})
+            }
+        }
+    } catch e { g_dirs = [] }
+}
+
+// 原子写（tmp + rename，tasks.leno 快照同模式）
+func save_json() {
+    try {
+        string tmp = dirs_file() + ".tmp"
+        files.write(tmp, jsons.encode(g_dirs))
+        if files.exists(dirs_file()) { files.delete(dirs_file()) }
+        dirs.rename(tmp, dirs_file())
+    } catch e {
+        print("[ldirs] library_dirs.json 写失败: " + _str(e))
+    }
+}
+
+// ==================== 对外 API ====================
+
+// 启动：server.leno main 调一次（tasks.start_manager 之前——它要用 effective_dir 定 g_lib）
+// seeds = config library_dirs 首启种子（相对路径已绝对化；json 缺失才用）
+export func start(string datadir, string main_root, Array[string] seeds) {
+    g_data = datadir
+    g_main = trim_root(main_root)
+    if not dirs.exists(g_data) {
+        try { dirs.mkdir_p(g_data) } catch e { print("[ldirs] data 建失败: " + _str(e)) }
+    }
+    load_json()
+    // 首启种子：json 不存在才走；与主库 realpath 相同的跳过（["../library"] 去重）
+    if not files.exists(dirs_file()) {
+        string main_norm = realpath_norm(g_main)
+        for seeds to s {
+            string p = trim_root(s)
+            if p == "" { continue }
+            string pn = realpath_norm(p)
+            if pn == main_norm or pn == g_main { continue }
+            if not dirs.exists(p) { continue }
+            g_dirs.add({key: "d" + _str(g_dirs.len() + 1), path: p,
+                        addedAt: times.format(times.now(), "%Y-%m-%d %H:%M:%S"),
+                        count: scan_dir(p, "").len()})
+        }
+        if g_dirs.len() > 0 { save_json() }
+    }
+    init_download()
+    g_loaded = 1
+}
+
+// 目录清单快照（handler 用；行拷贝防外部改动）
+export func list_dirs(): Array[Dict[string, any]] {
+    Array[Dict[string, any]] out = []
+    for g_dirs to d {
+        string key = _str(d.get("key", ""))
+        string path = _str(d.get("path", ""))
+        out.add({key: key, path: path,
+                 addedAt: _str(d.get("addedAt", "")),
+                 count: _int(d.get("count", 0))})
+    }
+    return out
+}
+
+// key → 根路径（未知 ⇒ ""）
+export func root_for(string key): string {
+    for g_dirs to d {
+        if _str(d.get("key", "")) == key { return _str(d.get("path", "")) }
+    }
+    return ""
+}
+
+// 登记：{ok:true, key, path, count} / {ok:false, code, error, message}
+export func add_dir(string raw_path): Dict {
+    string p = raw_path.trim()
+    if p == "" { return {ok: false, code: 400, error: "bad_param", message: "缺少 path"} }
+    // realpath 归一（symlink 逃逸 + 同目录不同写法去重的锚）
+    string pn = realpath_norm(p)
+    if pn == "" { pn = p }
+    pn = trim_root(pn)
+    if not dirs.exists(pn) {
+        return {ok: false, code: 404, error: "dir_not_found", message: "目录不存在: " + pn}
+    }
+    if not dirs.is_dir(pn) {
+        return {ok: false, code: 400, error: "not_a_dir", message: "不是目录: " + pn}
+    }
+    // 去重：已登记目录 or 主库（realpath 比对）
+    for g_dirs to d {
+        if realpath_norm(_str(d.get("path", ""))) == pn {
+            return {ok: false, code: 409, error: "duplicate",
+                    message: "已登记（" + _str(d.get("key", "")) + "）: " + pn}
+        }
+    }
+    if pn == g_main or pn == realpath_norm(g_main) {
+        return {ok: false, code: 409, error: "duplicate", message: "与主库相同: " + pn}
+    }
+    // key 分配：现有最大编号 + 1（删过的 key 不复用，避免客户端旧引用撞车）
+    int n = 1
+    for g_dirs to d {
+        string key = _str(d.get("key", ""))
+        // ⚠ slice 是双端闭区间 [a,b]：首字符判定用 take(0,1)，slice(0,1) 会取两个字符
+        if key.len() > 1 and key.take(0, 1) == "d" {
+            int v = 0
+            try { v = _int(key.slice(1, key.len() - 1)) } catch e { v = 0 }
+            if v >= n { n = v + 1 }   // 最大编号 + 1（>n 会让 d1 之后又发 d1 ✗）
+        }
+    }
+    string key = "d" + _str(n)
+    int cnt = scan_dir(pn, key).len()
+    // 写时复制重建：g_dirs 可能被 encode/赋值冻住（frozen 不可 add 实锤：
+    // remove 后再 add 500）⇒ 不原地改模块变量，rebuild 新数组再整体赋值
+    Array[Dict[string, any]] fresh = []
+    for g_dirs to d { fresh.add(d) }
+    fresh.add({key: key, path: pn,
+               addedAt: times.format(times.now(), "%Y-%m-%d %H:%M:%S"),
+               count: cnt})
+    g_dirs = fresh
+    save_json()
+    return {ok: true, key: key, path: pn, count: cnt}
+}
+
+// 移除（清单删 + json 落盘；磁盘文件不动，只退出列表）
+export func remove_dir(string key): bool {
+    int idx = -1
+    int i = 0
+    for g_dirs to d {
+        if _str(d.get("key", "")) == key { idx = i }
+        i = i + 1
+    }
+    if idx < 0 { return false }
+    Array[Dict[string, any]] out = []
+    i = 0
+    for g_dirs to d {
+        if i != idx { out.add(d) }
+        i = i + 1
+    }
+    g_dirs = out
+    save_json()
+    return true
+}
+
+// ==================== 下载目录指针（data/download_dir.json）====================
+// 下载目录 = 新任务落盘处；指针为空 ⇒ 主库。指针目录未登记时自动登记进 g_dirs
+// ⇒ 下好的歌立刻出现在库列表，播放走 /media/<key>/<name>（/music 主库挂载不受切换影响）。
+// 不做迁移：已提交任务按快照 libdir 写完原目录；指针切换零文件搬运。
+// 写点纪律：use_as_download（端点单点）+ init_download（启动归一）；读方无锁容忍 last-value。
+
+func dl_file(): string { return g_data + "/download_dir.json" }
+
+func load_dl_json() {
+    g_dl_path = ""
+    g_dl_key = "main"
+    if not files.exists(dl_file()) { return }
+    try {
+        var dv = jsons.decode(files.read(dl_file()))
+        if dv is Dict {
+            Dict d = dv as Dict
+            string p = _str(d.get("path", ""))
+            string k = _str(d.get("key", "main"))
+            if p != "" and dirs.exists(p) {
+                g_dl_path = trim_root(p)
+                if k != "" { g_dl_key = k }
+            }
+        }
+    } catch e {
+        g_dl_path = ""
+        g_dl_key = "main"
+    }
+}
+
+// 原子写（tmp+rename，save_json 同款）
+func save_dl_json() {
+    try {
+        string tmp = dl_file() + ".tmp"
+        files.write(tmp, jsons.encode({path: g_dl_path, key: g_dl_key}))
+        if files.exists(dl_file()) { files.delete(dl_file()) }
+        dirs.rename(tmp, dl_file())
+    } catch e {
+        print("[ldirs] download_dir.json 写失败: " + _str(e))
+    }
+}
+
+// 启动归一：指针目录必须登记在册（未登记补登，存的 key 过期则对齐登记表实况）；
+// 目录没了/登记失败 ⇒ 指针静默回落主库（家庭场景目录拔走是常态，不炸启动）
+func init_download() {
+    load_dl_json()
+    if g_dl_path == "" { return }
+    string pn = realpath_norm(g_dl_path)
+    if pn == "" { pn = trim_root(g_dl_path) }
+    if pn == g_main or pn == realpath_norm(g_main) {
+        g_dl_path = ""
+        g_dl_key = "main"
+        save_dl_json()
+        return
+    }
+    string found = ""
+    for g_dirs to d {
+        if realpath_norm(_str(d.get("path", ""))) == pn { found = _str(d.get("key", "")) }
+    }
+    if found == "" {
+        Dict r = add_dir(pn)
+        if _str(r.get("ok", "")) == "true" { found = _str(r.get("key", "")) }
+    }
+    if found == "" {
+        print("[ldirs] 下载目录登记失败，回落主库: " + g_dl_path)
+        g_dl_path = ""
+        g_dl_key = "main"
+    } else {
+        g_dl_path = pn
+        g_dl_key = found
+    }
+    save_dl_json()
+}
+
+// 端点主体：校验 → 指针=主库特判清空 → 已登记复用 key → 未登记走 add_dir 登记 → 落盘。
+// {ok:true, key, path} / {ok:false, code, error, message}（与 add_dir 失败形态同构）
+export func use_as_download(string raw_path): Dict {
+    string p = raw_path.trim()
+    if p == "" { return {ok: false, code: 400, error: "bad_param", message: "缺少 path"} }
+    string pn = realpath_norm(p)
+    if pn == "" { pn = trim_root(p) }
+    if not dirs.exists(pn) {
+        return {ok: false, code: 404, error: "dir_not_found", message: "目录不存在: " + pn}
+    }
+    if not dirs.is_dir(pn) {
+        return {ok: false, code: 400, error: "not_a_dir", message: "不是目录: " + pn}
+    }
+    if pn == g_main or pn == realpath_norm(g_main) {
+        g_dl_path = ""
+        g_dl_key = "main"
+        save_dl_json()
+        return {ok: true, key: "main", path: g_main}
+    }
+    for g_dirs to d {
+        if realpath_norm(_str(d.get("path", ""))) == pn {
+            g_dl_path = pn
+            g_dl_key = _str(d.get("key", ""))
+            save_dl_json()
+            return {ok: true, key: g_dl_key, path: pn}
+        }
+    }
+    Dict r = add_dir(pn)
+    if _str(r.get("ok", "")) != "true" { return r }
+    g_dl_path = pn
+    g_dl_key = _str(r.get("key", ""))
+    save_dl_json()
+    return {ok: true, key: g_dl_key, path: pn}
+}
+
+// 健康回显：生效下载目录 + 其 /media 键（空指针 ⇒ 主库/"main"）
+export func effective_dir(): string {
+    if g_dl_path == "" { return g_main }
+    return g_dl_path
+}
+
+export func effective_key(): string {
+    if g_dl_path == "" { return "main" }
+    return g_dl_key
+}
+
+// done 烘焙 fallback 用：路径 → 所属登记键（"main" / "dN"；都不沾 ⇒ ""）
+export func key_for_path(string full): string {
+    if strings.starts_with(full, g_main + "/") { return "main" }
+    for g_dirs to d {
+        string root = trim_root(_str(d.get("path", "")))
+        if root != "" and strings.starts_with(full, root + "/") {
+            return _str(d.get("key", ""))
+        }
+    }
+    return ""
+}

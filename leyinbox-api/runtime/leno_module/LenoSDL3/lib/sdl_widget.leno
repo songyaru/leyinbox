@@ -1,0 +1,105 @@
+﻿// sdl_widget.leno — 控件统一接口（face）
+// 任何希望被 Window.run() 自动管理（接收事件 + 自动渲染）的控件都必须 impl Widget。
+// 这样新增控件只需 win.add(widget) 一行，无需再修改 sdl_window.leno。
+import "sdl_event.leno" as evt; use evt.Event
+import "sdl_renderer.leno" as ren; use ren.Renderer
+
+// ★ 2026-11-27：**可选**的"每帧推进"能力（不是所有控件都要实现）
+//   控件只返回"还在动"，续帧由窗口负责 ⇒ 不用在每个控件的 render 里手写 pump + requestRedraw。
+//   ⚠ 必须**自己**也 `core.requestRedraw()`（双保险）：万一窗口那边的续帧被节流/漏掉，
+//     还有这一条兜底 —— 之前就有一次"删掉控件侧续帧、全靠窗口"结果 Aria 滚不动 ✗
+export face Tickable {
+    func tick(float dt): bool
+}
+
+export face Widget {
+    // 布局所需：返回控件的自然尺寸（用于自动排版）
+    func get_w(): float
+    func get_h(): float
+    // 布局所需：设置控件位置（左上角）
+    func set_pos(float x, float y)
+    // 布局所需：设置控件尺寸（HBox/VBox 的 expand / stretch 会调用）
+    func set_size(float w, float h)
+    // 处理一个事件（鼠标/键盘/窗口等）
+    func process(Event ev)
+    // 用给定渲染器绘制自身
+    func render(Renderer r)
+    // 释放资源（字体、纹理等）
+    func dispose()
+}
+
+// ★ 2026-12-06：**可选**的命中测试能力 —— 容器据此把"鼠标按下 / 滚轮"只投给命中的那个子控件，
+//   不再像以前那样**广播**给所有子控件（漏写 contains 守卫的控件会"穿透"到别的控件上，
+//   例如 TreeView 的右键菜单曾在编辑器/终端上弹出来）。
+//   ⚠ 做成**可选 face** 而不是塞进 Widget：第三方自定义控件不实现它时退回**广播**
+//     ⇒ 老控件/老应用零改动、行为不变（渐进迁移）。
+export face HitTest {
+    func contains(float mx, float my): bool
+}
+
+// ★ 2026-12-07：**可选**的"显隐上报" —— 命中路由据此**跳过隐藏控件**。
+//   为什么必须加（Aria 实测）：窗口/容器的命中路由只问 `contains`，不看 `visible`
+//   ⇒ 隐藏的浮层（`win.add(panel)` + `set_visible(false)`，如 Aria 的歌词层 / 播放列表浮层）
+//     照样**盖住整块内容区抢走 mouse-down**：卡片悬停正常（motion 是广播的），
+//     但点收藏/下载/添加全部没反应，而侧栏、底栏（不在浮层矩形内）一切正常 ✗
+//   ⇒ 命中测试必须把 is_visible()==false 的控件整个跳过（连同它的子树）。
+//   做成**可选** face：没实现的第三方控件按"可见"处理，老行为不变 ✓
+export face Visible {
+    func is_visible(): bool
+}
+
+// ★ 2026-12-06：**可选**的键盘导航闸门 —— 复合控件（Table / TreeView）在"内嵌 Edit 编辑中"返回 false，
+//   窗口焦点链就不截胡 Tab / Enter / Space（否则行内改名按回车提交不了、空格也打不出来）。
+export face KeyNav {
+    func key_nav_enabled(): bool
+}
+
+// ★ 2026-12-06：**可选**的焦点上报 —— 自定义复合控件告诉窗口"真正接收键盘的是我里面那个控件"
+//   （通常是内嵌 Edit）。窗口焦点链会递归收集它 ⇒ 点进自定义复合控件也能正确聚焦、键盘只投焦点控件
+//   之后文字仍输得进去。
+//   · 没有可聚焦子控件时**返回自己**（窗口会忽略"自己" ⇒ 不再往下找）
+//   · 返回的内建控件（Edit/Button/…）窗口会自动 focus/blur；自定义控件请返回内部那个内建 Edit
+export face Focusable {
+    func focus_target(): Widget
+}
+
+// ★ 2026-12-19 反哺（LenoIDE AI 对话列表控件多时整页卡）：
+//   滚动容器的**渲染视口裁剪**。此前 ScrollView 只 pushClipRect 裁像素，内容树里**每个**
+//   控件（完全在视口外的几百个动作行/Label 也算）仍要逐个走 relayout + render 发绘制调用；
+//   60 条含动作行的回复（约 2700 个控件）实测每帧 ~19ms。现在滚动容器渲染内容前往这里登记
+//   当前可见矩形，VBox/HBox 渲染子控件前先 cull_skip() 跳过完全在视口外的子树（整行连子控件
+//   一起跳过）。非滚动区域不登记 ⇒ cull_skip 恒 false，老控件/老界面逐像素不变 ✓
+var g_cullOn = false
+var g_cullX = 0.0
+var g_cullY = 0.0
+var g_cullW = 0.0
+var g_cullH = 0.0
+
+// 进入一个视口裁剪区；返回旧状态 [on, x, y, w, h] 便于嵌套滚动容器恢复
+export func cull_push(float x, float y, float w, float h): Array[float] {
+    Array[float] old = []
+    old.add(if g_cullOn then 1.0 else 0.0)
+    old.add(g_cullX); old.add(g_cullY); old.add(g_cullW); old.add(g_cullH)
+    g_cullOn = true
+    g_cullX = x; g_cullY = y; g_cullW = w; g_cullH = h
+    return old
+}
+
+export func cull_pop(Array[float] old) {
+    if old.len() >= 5 {
+        g_cullOn = old[0] > 0.5
+        g_cullX = old[1]; g_cullY = old[2]; g_cullW = old[3]; g_cullH = old[4]
+    } else {
+        g_cullOn = false
+    }
+}
+
+// 该矩形是否完全落在当前视口外（可跳过绘制）。留 12px 余量：卡片阴影/角标/焦点环可以溢出
+// 自身边界一点点，不能因为贴边就被裁掉。
+export func cull_skip(float x, float y, float w, float h): bool {
+    if not g_cullOn { return false }
+    float m = 12.0
+    if x + w + m < g_cullX or x - m > g_cullX + g_cullW { return true }
+    if y + h + m < g_cullY or y - m > g_cullY + g_cullH { return true }
+    return false
+}

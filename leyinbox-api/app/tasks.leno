@@ -1,0 +1,594 @@
+// tasks.leno — 下载任务管理器（PLAN.md §4.2 并发纪律的核心）
+//
+// 模型（照 §4.2 图）：
+//   API worker（可能 ×4，各自 buildApp）        任务管理线程 ×1（task_loop，单点）
+//     handler 只做两件事：                        持有任务表 g_tasks（只有它写内存）
+//       ① 读 data/tasks.json 快照（只读文件）        每次状态变更 → 原子写 tasks.json
+//       ② 向 g_ctrl 发 {cmd:add/cancel, ...}         按并发上限派生下载线程
+//                          │                              │
+//                          └──── g_ctrl（单点汇流）◄───────┘
+//                                        ▲ 进度/状态也走这条通道（单点汇流，PLAN 原话）
+//   下载任务线程（dl_core.dl_run，并发上限 2）：每任务自带 HttpClient + 专属 cmd 通道
+//
+// 汇流消息协议（g_ctrl 上跑）：
+//   {cmd:"add", task:Dict}      API → 管理线程：提交任务
+//   {cmd:"cancel", id:string}   API → 管理线程：取消
+//   ["progress", id, got, total, path]  任务线程 → 管理线程（dl_one 直发）
+//   ["state", id, state, extra]        任务线程 → 管理线程：状态变更
+//   ["lyric", id, bytes, path]          任务线程 → 管理线程：歌词落盘
+//
+// 崩溃恢复：重启后 tasks.json 里残留的活跃态（downloading/resolving/queued/cancelling）
+// 一律标 failed（半截文件带 @ 前缀留着，同 ref 重提交自动续传 ✓）；
+// queued 不重派——快照不含 _job，重派必缺 job（审查发现②，修法 b）
+
+import times
+import jsons
+import dirs
+import files
+import threads
+import ffi
+import "./dl_core.leno" as dlc
+import "./fx_preset.leno" as fx
+import "./songrow.leno" as srow
+import "./library_dirs.leno" as ldirs
+
+// ==================== 模块级状态（管理线程独占写；API 侧只读文件快照）====================
+var g_ctrl = null                 // Channel：汇流通道（start_manager 建）
+string g_lib = "library"
+string g_data = "data"
+int g_max = 2                     // 并发下载上限
+Array[Dict[string, any]] g_tasks = []          // 任务表（只有管理线程写）
+Array[string] g_queue = []        // 排队中的任务 id
+int g_seq = 0                     // id 序号
+int g_hist_seq = 0
+int g_last_snap_ms = 0            // 上次快照时刻（progress 节流用；管理线程独占写）
+
+// ==================== R1 加固（FX 修复轮）：stdout 冲刷 + 管理线程心跳 ====================
+// 取证痛点：stdout 块缓冲把管理线程死前痕迹全吞（十战取消链 + 十三战 05:22 两次抓现行
+// 都无日志可看）。修：① io_flush()=fflush(NULL) 刷全部流——每条消息处理后冲一次，
+// 死前痕迹在下一条消息前落盘 ② beat() 心跳文件 data/.heartbeat（epoch 秒）供 h_health
+// 判活：有活跃任务且 age>60s ⇒ stale（idle 无消息属正常，不标）。
+// 句柄必须 thread_local——模块级 ffi 句柄跨堆写被 VM 拒（记忆档案 #8-9 同坑）。
+clib stdio {
+    i32 fflush(Ptr[u8] h)
+}
+thread_local var g_stdio = null
+func io_flush() {
+    if g_stdio == null {
+        g_stdio = ffi.load("/usr/lib/libSystem.B.dylib")
+    }
+    try { (g_stdio as stdio).fflush(null) } catch e { return }   // 刷失败=放弃（冲刷本身不再打日志防递归）
+}
+func hb_file(): string { return g_data + "/.heartbeat" }
+func beat() {
+    try { files.write(hb_file(), _str(_int(times.now()))) } catch e { return }   // 心跳写失败下轮再写
+}
+
+func snap_path(): string { return g_data + "/tasks.json" }
+func hist_file(): string { return g_data + "/history.json" }
+
+// 路径尾段（最后一个 "/" 之后；文件名已消毒不含 "/" ⇒ 从尾部找即可）
+func basename(string path): string {
+    int i = path.len() - 1
+    while i >= 0 {
+        if path[i] == "/" { return path.slice(i + 1, path.len() - 1) }
+        i = i - 1
+    }
+    return path
+}
+
+// ==================== 对外 API（handler 调用）====================
+
+// 启动管理器（server.leno main 里调一次，serveWorkers 之前；必须在 ldirs.start 之后——
+// 生效下载目录指针读自 ldirs.effective_dir）
+export func start_manager(string libdir, string datadir, int maxn) {
+    g_lib = libdir
+    string dl = ldirs.effective_dir()
+    if dl != "" { g_lib = dl }
+    g_data = datadir
+    g_max = maxn
+    if g_max < 1 { g_max = 1 }
+    if not dirs.exists(g_data) {
+        try { dirs.mkdir_p(g_data) } catch e { print("[tasks] data 目录建失败: " + _str(e)) }
+    }
+    g_ctrl = threads.channel(256)
+    load_snapshot()
+    load_history()
+    var t = threads.start(task_loop)
+    if t == null { print("[tasks] 管理线程没起来！") }
+    print("[tasks] 管理线程就绪（并发上限 " + _str(g_max) + "，库 " + g_lib + "）")
+    io_flush()
+}
+
+export func ctrl(): any { return g_ctrl }
+
+// 提交任务：返回任务 Dict（state=queued 起步；真正派发由管理线程定）
+export func submit(string ref, string src, string title, string artist,
+                   string base, Array[string] row, bool lyric): Dict {
+    g_seq = g_seq + 1
+    string id = "t" + times.format(times.now(), "%m%d%H%M%S") + _str(g_seq)
+    Dict[string, any] task = {
+        id: id, state: "queued", ref: ref, source: src,
+        title: title, artist: artist,
+        bytes_done: 0, bytes_total: 0, percent: 0,
+        path: "", file_url: "", error: "",
+        created_at: times.format(times.now(), "%Y-%m-%d %H:%M:%S"),
+        updated_at: times.format(times.now(), "%Y-%m-%d %H:%M:%S")
+    }
+    // 内部字段（不进快照）：row + base + libdir + lyric
+    Dict[string, any] job = {id: id, ref: ref, src: src, base: base, libdir: g_lib,
+                lyric: lyric, row: row}
+    task.set("_job", job)
+    var c = g_ctrl
+    if c != null { c.send({cmd: "add", task: task}) }
+    return task
+}
+
+// 取消（handler 侧只投递；管理线程改状态 + 发 cmd 通道）
+export func cancel(string id): bool {
+    var c = g_ctrl
+    if c == null { return false }
+    c.send({cmd: "cancel", id: id})
+    return true
+}
+
+// ==================== 快照读写（API 侧只读文件）====================
+
+// 读快照给 API 用（文件缺失/坏 ⇒ 空表）
+export func read_tasks(): Array[Dict[string, any]] {
+    Array[Dict[string, any]] out = []
+    string p = snap_path()
+    if not files.exists(p) { return out }
+    try {
+        string raw = files.read(p)
+        var arr = jsons.decode(raw)
+        if arr is Array {
+            for arr to it {
+                var d = it as Dict[string, any]
+                if d != null { out.add(d) }
+            }
+        }
+    } catch e { out = [] }
+    return out
+}
+
+// 管理线程内部：恢复上次快照（残留的活跃态一律标 failed）
+// queued 不重派：快照不含 _job（save_snapshot 摘掉了），重派必「缺 job」
+// ⇒ 直接标 failed（审查发现② 修法 b）；同 ref 重新提交即可，find_local 去重 ✓
+func load_snapshot() {
+    g_tasks = read_tasks()
+    for g_tasks to t {
+        if t is Dict[string, any] => d {          // F1 护栏（同 find_task）
+            string st = _str(d.get("state", ""))
+            if st == "downloading" or st == "resolving" or st == "queued" or st == "cancelling" {
+                string why = "服务重启，任务中断（半截文件可续传）"
+                if st == "queued" { why = "服务重启：排队中" }
+                d.set("state", "failed")
+                d.set("error", why)
+                d.set("updated_at", times.format(times.now(), "%Y-%m-%d %H:%M:%S"))
+            }
+        }
+    }
+    save_snapshot()
+}
+
+// F1 净化（QA-QUEUE 轮）：g_tasks 内存数组曾混入 string 条目（12-30 线上两任
+// manager 同签名死 + 孤勇者行冻结；server.log 29 条「类型 string 上不存在方法
+// get/keys」）——混入后逐条炸、消息被 catch 静默吞掉。
+// ⚠ 12-30 晚线上抓现行修正认知：毒条目的**类型标签可能也是坏的**——sanitize
+// 的 is Dict 检查放行、pub 循环同一条目取出是 string。标签级护栏拦不住，
+// 真正起作用的是 ② 的逐条 try/catch；本函数保留作静态坏条目的摘除层。
+// 修法：① 本函数倒序摘除非 Dict 条目 ② find_task/active_count/save_snapshot
+// 迭代处逐条 try/catch（唯一可信防线）③ add 分支源头校验 id ④ 分派 catch
+// 日志带消息上下文（cmd/kind + id），毒帧不再无声
+func sanitize_tasks() {
+    int bad = 0
+    int i = g_tasks.len() - 1
+    while i >= 0 {
+        if not (g_tasks[i] is Dict) {
+            g_tasks.remove(i)
+            bad = bad + 1
+        }
+        i = i - 1
+    }
+    if bad > 0 {
+        print("[tasks] 净化 g_tasks：摘掉 " + _str(bad) + " 个非 Dict 条目")
+        io_flush()
+    }
+}
+
+// 管理线程内部：原子写快照（tmp + rename；内部字段 _job/_cmd 不进快照）
+func save_snapshot() {
+    sanitize_tasks()
+    Array[Dict[string, any]] pub = []
+    for g_tasks to t {
+        try {                                     // F1-v2：毒条目跳过不炸整次快照
+            Dict[string, any] p = {}
+            for t.keys() to k {
+                string key = _str(k)
+                if key != "_job" and key != "_cmd" { p.set(key, t.get(key, "")) }
+            }
+            pub.add(p)
+        } catch e {
+            print("[tasks] 快照跳过毒条目: " + _str(e))
+        }
+    }
+    try {
+        string tmp = snap_path() + ".tmp"
+        files.write(tmp, jsons.encode(pub))
+        if files.exists(snap_path()) { files.delete(snap_path()) }
+        dirs.rename(tmp, snap_path())
+    } catch e {
+        print("[tasks] 快照写失败: " + _str(e))
+    }
+}
+
+// ==================== history.json（done 时追加，上限 1000 滚动）====================
+Array[Dict[string, any]] g_history = []
+
+func load_history() {
+    string p = hist_file()
+    if not files.exists(p) { return }
+    try {
+        var arr = jsons.decode(files.read(p))
+        if arr is Array {
+            for arr to it {
+                var d = it as Dict[string, any]
+                if d != null { g_history.add(d) }
+            }
+        }
+    } catch e { g_history = [] }
+}
+
+func append_history(Dict task) {
+    Dict[string, any] h = {
+        ref: _str(task.get("ref", "")),
+        title: _str(task.get("title", "")),
+        path: _str(task.get("path", "")),
+        size: task.get("bytes_done", 0),
+        ts: times.format(times.now(), "%Y-%m-%d %H:%M:%S")
+    }
+    g_history.add(h)
+    while g_history.len() > 1000 { g_history.remove(0) }
+    try {
+        string tmp = hist_file() + ".tmp"
+        files.write(tmp, jsons.encode(g_history))
+        if files.exists(hist_file()) { files.delete(hist_file()) }
+        dirs.rename(tmp, hist_file())
+    } catch e { print("[tasks] history 写失败: " + _str(e)) }
+}
+
+// ==================== 本地源即时完成（source=local）====================
+// h_download 的 local 分支拼行：row[0]="dir/name"（ref 的 id 段）、row[9]=全路径。
+// 文件已在盘 ⇒ 不起下载线程不进队列，add 时就地 done；file_url 走 fx 烘焙
+// （预设 ≠0 与网络任务同烘，fallback=/media/<dir>/<name>——bake_url 默认回 /music/
+// 只对主库静态挂载成立，登记目录只有 /media 路由）。
+
+func local_task_src(Dict[string, any] task): bool {
+    var jv = task.get("_job", null)
+    if jv is Dict[string, any] => j {
+        return _str(j.get("src", "")) == "local"
+    }
+    return false
+}
+
+func local_finish(Dict[string, any] task) {
+    var jv = task.get("_job", null)
+    if not (jv is Dict[string, any]) {
+        task.set("state", "failed")
+        task.set("error", "local 任务缺 job")
+        save_snapshot()
+        io_flush()
+        return
+    }
+    Dict[string, any] j = jv as Dict[string, any]
+    var rv = j.get("row", null)
+    if not (rv is Array) {
+        task.set("state", "failed")
+        task.set("error", "local 任务缺 row")
+        save_snapshot()
+        io_flush()
+        return
+    }
+    Array[string] row = rv as Array[string]
+    string full = srow.rowurl(row)
+    string rid = srow.rowid(row)
+    int slash = rid.find("/")
+    if full == "" or slash <= 0 or slash >= rid.len() - 1 {
+        task.set("state", "failed")
+        task.set("error", "local 任务 row 不完整（应 dir/name + 全路径）")
+        save_snapshot()
+        io_flush()
+        return
+    }
+    task.set("state", "done")
+    task.set("path", full)
+    task.set("percent", 100)
+    task.set("file_url", fx.bake_url(full, "/media/" + rid))
+    task.set("updated_at", times.format(times.now(), "%Y-%m-%d %H:%M:%S"))
+    append_history(task)
+    save_snapshot()
+    io_flush()
+}
+
+// ==================== 管理线程主体 ====================
+
+// F1-v2 安全取 id：毒条目的**类型标签可能也是坏的**（12-30 线上抓现行：sanitize
+// 的 is Dict 检查放行、save_snapshot pub 循环同一条目取出是 string ⇒ 标签级
+// 护栏拦不住）⇒ 唯一可信的防线是逐条 try/catch。取不出 id 回 ""，调用方跳过。
+func safe_task_id(any t): string {
+    try {
+        if t is Dict[string, any] => d { return _str(d.get("id", "")) }
+    } catch e { return "" }
+    return ""
+}
+
+func find_task(string id): Dict[string, any]? {
+    for g_tasks to t {
+        if safe_task_id(t) == id { return t }     // F1-v2：逐条 try/catch 护栏
+    }
+    return null
+}
+
+func active_count(): int {
+    int n = 0
+    for g_tasks to t {
+        try {
+            if t is Dict[string, any] => d {
+                string st = _str(d.get("state", ""))
+                if st == "downloading" or st == "resolving" { n = n + 1 }
+            }
+        } catch e { continue }                    // F1-v2：毒条目不带走整次计数
+    }
+    return n
+}
+
+// 派发一个排队任务（有槽就起线程）
+func dispatch_next() {
+    while g_queue.len() > 0 {
+        if active_count() >= g_max { return }
+        string qid = g_queue[0]
+        g_queue.remove(0)
+        var t = find_task(qid)
+        if t is null { continue }
+        if t is Dict[string, any] => task {
+            spawn_task(task)
+        }
+    }
+}
+
+func spawn_task(Dict[string, any] task) {
+    var jobv = task.get("_job", null)
+    if jobv is null {
+        task.set("state", "failed")
+        task.set("error", "内部错误：缺 job")
+        save_snapshot()
+        return
+    }
+    var cmdch = threads.channel(4)
+    task.set("_cmd", cmdch)
+    task.set("state", "queued")
+    save_snapshot()
+    var t = threads.start(dlc.dl_run, jobv, g_ctrl, cmdch)
+    if t == null {
+        task.set("state", "failed")
+        task.set("error", "下载线程没起来")
+        save_snapshot()
+    }
+}
+
+// 主循环：阻塞收汇流通道，按消息类型分派
+// R1 加固：① 每条消息分派包 try/catch（单条异常不带走线程）② 消息级日志
+//（add/cancel/终态打印 id——_job 传值核查点）③ beat() 心跳每轮 ④ io_flush 崩溃痕迹落盘
+func task_loop() {
+    beat()
+    while true {
+        var c = g_ctrl
+        if c == null { break }
+        var v = c.receive()
+        if v == null { break }              // 通道关 ⇒ 收工
+        beat()
+        if v is Dict[string, any] {
+            Dict[string, any] m = v as Dict[string, any]
+            string cmd = _str(m.get("cmd", ""))
+            string mid = _str(m.get("id", ""))
+            try {
+            if cmd == "add" {
+                var tv = m.get("task", null)
+                if tv is Dict[string, any] {
+                    Dict[string, any] task = tv as Dict[string, any]
+                    // F1-v2 源头校验：毒消息的 task 字段可能是 string（is Dict
+                    // 标签坏着也放行）⇒ id 取不出就拒收，别让它进 g_tasks
+                    string id = ""
+                    try { id = _str(task.get("id", "")) } catch e { id = "" }
+                    if id == "" {
+                        print("[tasks] add 拒收毒 task（is Dict 过但 id 取不出）")
+                        io_flush()
+                    } else {
+                    g_tasks.add(task)
+                    // R1 消息级日志：id + _job 在否 + 路由决定
+                    string jobtag = ""
+                    if task.get("_job", null) is null { jobtag = " job=缺" }
+                    if local_task_src(task) {
+                        // 本地源：文件已在盘 ⇒ 就地完成（不起线程不进队列）
+                        print("[tasks] add " + id + jobtag + " → local done")
+                        local_finish(task)
+                    } else {
+                        string route = "queue"
+                        if active_count() < g_max { route = "spawn" }
+                        print("[tasks] add " + id + jobtag + " → " + route)
+                        if route == "spawn" {
+                            spawn_task(task)
+                        } else {
+                            g_queue.add(id)
+                            task.set("state", "queued")
+                            save_snapshot()
+                        }
+                    }
+                    }   // F1-v2 源头校验 else 闭合
+                }
+            } else if cmd == "cancel" {
+                string id = _str(m.get("id", ""))
+                print("[tasks] cancel " + id)
+                var t = find_task(id)
+                if t != null {
+                    Dict[string, any] task = t as Dict[string, any]
+                    string st = _str(task.get("state", ""))
+                    if st == "done" or st == "failed" or st == "cancelled" {
+                        task.set("state", "failed")
+                        task.set("error", "bad_state：" + st + " 的任务不可取消")
+                    } else {
+                        // 排队中 ⇒ 直接踢出队列
+                        int qi = 0
+                        while qi < g_queue.len() {
+                            if g_queue[qi] == id { g_queue.remove(qi) }
+                            else { qi = qi + 1 }
+                        }
+                        // ⚠ 取消帧可能抢在 set("cancelling") 之前就到（worker 在两片之间就返回了）。
+                        //   分派顶部的 set("state", st) 已无条件落过终态，靠状态字面判不出来 ⇒
+                        //   终态分支置哨兵 _cancelling：投完 cancel 看到哨兵 = 帧已处理完，别再盖。
+                        //   （盖掉的后果：state 停在 cancelling 且 _cmd 不摘 ⇒ 槽位永不释放）
+                        task.remove("_cancelling")
+                        var cv = task.get("_cmd", null)
+                        if cv is Channel {
+                            var ch = cv as Channel
+                            ch.try_send("cancel")
+                        }
+                        if task.get("_cancelling", null) != null {
+                            task.remove("_cancelling")      // 取消帧已处理 ⇒ 保持终态
+                        } else {
+                            task.set("state", "cancelling")
+                            // queued 没有 worker 线程（_job 还在但没起线程）⇒ 不会有人回帧，
+                            // 就地落终态并放槽；否则 state 永远停在 cancelling
+                            if st == "queued" {
+                                task.set("state", "cancelled")
+                                task.set("error", "")
+                                task.remove("_cmd")
+                                save_snapshot()
+                                dispatch_next()
+                            }
+                        }
+                    }
+                    save_snapshot()
+                }
+            } else if cmd == "set_download_dir" {
+                // 下载目录指针切换：api.leno 端点已登记+落盘指针，这里只更落盘处
+                // （零文件搬运——已提交任务按自己快照的 libdir 写完原目录）
+                string p = _str(m.get("path", ""))
+                if p != "" { g_lib = p }
+                print("[tasks] set_download_dir → " + g_lib)
+            }
+            } catch e {
+                // F1 ③：带消息上下文——毒帧不再无声（原日志只有异常文本，无 cmd/id）
+                print("[tasks] 消息分派异常（dict cmd=" + cmd + " id=" + mid + "）: " + _str(e))
+                io_flush()
+            }
+        } else if v is Array {
+            Array[string] m = v as Array[string]
+            string kind = ""
+            string mid = ""
+            if m.len() >= 1 { kind = m[0] }
+            if m.len() >= 2 { mid = m[1] }
+            try {
+            if m.len() == 0 { continue }
+            if kind == "progress" and m.len() >= 5 {
+                string id = m[1]
+                var t = find_task(id)
+                if t != null {
+                    Dict[string, any] task = t as Dict[string, any]
+                    int got = _int(m[2])
+                    int total = _int(m[3])
+                    task.set("bytes_done", got)
+                    if total > 0 {
+                        task.set("bytes_total", total)
+                        task.set("percent", got * 100 / total)
+                    }
+                    task.set("path", m[4])
+                    task.set("updated_at", times.format(times.now(), "%Y-%m-%d %H:%M:%S"))
+                    // 节流（审查建议⑥）：内存照更，快照 <2s 跳过——终态帧由 state
+                    // 分支强制落盘，最后一帧进度丢不了对账（done 时 percent=100）
+                    int nowms = _int(times.ms())
+                    if nowms - g_last_snap_ms >= 2000 {
+                        save_snapshot()
+                        g_last_snap_ms = nowms
+                    }
+                }
+            } else if kind == "state" and m.len() >= 4 {
+                string id = m[1]
+                string st = m[2]
+                string extra = m[3]
+                var t = find_task(id)
+                if t != null {
+                    Dict[string, any] task = t as Dict[string, any]
+                    task.set("state", st)
+                    task.set("updated_at", times.format(times.now(), "%Y-%m-%d %H:%M:%S"))
+                    if st == "done" {
+                        print("[tasks] " + id + " done " + extra)
+                        task.set("path", extra)
+                        task.set("percent", 100)
+                        // file_url：S2 烘焙——全局预设 ≠0 时渲染音效版并给 /fx/<key>
+                        // （bridge.sh 零改动音箱自动播音效版）；=0 回 fallback——
+                        // 文件所在目录决定回 /music/<base>（主库）还是 /media/<key>/<base>
+                        // （指针切到登记目录后 done 的落盘文件；/music 挂载只认主库）
+                        string fb = ""
+                        string dk = ldirs.key_for_path(extra)
+                        if dk != "" and dk != "main" {
+                            fb = "/media/" + dk + "/" + basename(extra)
+                        }
+                        task.set("file_url", fx.bake_url(extra, fb))
+                        append_history(task)
+                        // 任务表里摘掉 cmd 通道（终态任务不再需要）
+                        task.remove("_cmd")
+                        save_snapshot()
+                        dispatch_next()
+                    } else if st == "failed" or st == "cancelled" {
+                        print("[tasks] " + id + " " + st + " " + extra)
+                        // 半截文件路径按来源分口径：worker 回帧的 extra 是 outpath（可能 @ 名），
+                        // 管理器这边记的 path 是上一帧 progress 的落盘名——两值可能不同。
+                        // failed 以 extra 为准（重试要接着写同一个文件），cancelled 以 path 为准
+                        // （extra 空/是 @ 名时不能盖掉真路径）。
+                        // ⚠ cancelled 原本掉进下面的 else：_cmd 不摘 ⇒ 槽位不释放，
+                        //   两个 downloading 都取消后队列里的任务永远排不上（槽位泄漏）
+                        if st == "failed" {
+                            if extra != "" and not extra.has("目录") and not extra.has("线程") {
+                                task.set("path", extra)   // failed 也带上半截文件路径（可续传）
+                            }
+                        } else {
+                            string pth = _str(task.get("path", ""))
+                            if pth == "" and extra != "" and not extra.has("目录") and not extra.has("线程") {
+                                task.set("path", extra)
+                            }
+                        }
+                        task.set("error", extra)
+                        task.set("bytes_total", 0)   // 取消帧不带总量，留着旧值会让 UI 显示满进度
+                        task.remove("_cmd")
+                        // 哨兵：cancel 命令分支投完 cancel 后据此判断"取消帧已处理完"
+                        if _str(task.get("state", "")) == "cancelled" { task.set("_cancelling", true) }
+                        save_snapshot()
+                        dispatch_next()
+                    } else {
+                        if st == "downloading" { task.set("path", extra) }
+                        save_snapshot()
+                    }
+                }
+            } else if kind == "lyric" and m.len() >= 4 {
+                string id = m[1]
+                var t = find_task(id)
+                if t != null {
+                    Dict[string, any] task = t as Dict[string, any]
+                    task.set("lyric_bytes", _int(m[2]))
+                    task.set("lyric_path", m[3])
+                    save_snapshot()
+                }
+            }
+            } catch e {
+                // F1 ③：带消息上下文（同 dict 分支）
+                print("[tasks] 消息分派异常（array kind=" + kind + " id=" + mid + "）: " + _str(e))
+                io_flush()
+            }
+        }
+        io_flush()
+    }
+    print("[tasks] 管理线程收工")
+    io_flush()
+}

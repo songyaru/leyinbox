@@ -1,0 +1,218 @@
+// fx_preset.leno — 音效预设表 + 全局预设状态 + ffmpeg 预渲染缓存（S2）
+//
+// 计划出处：feature-plan v2 §2.6 / §3-S2；参数表 multidir-audio-research §2.4
+// （7 预设全部本机 -f null 验证 0 clip 0 error；bass 配方 volume 前置消 clip）。
+//
+// 形态：
+//   · 预设表 = 常量表（0 原音短路不渲染）
+//   · 全局预设 = data/fx_prefs.json（{"preset": N}）——app 与音箱**共享同一预设**，
+//     这是 bridge.sh 零改动的关键：下载 done 时 file_url 按当前预设烘焙
+//   · 缓存 = data/fx_cache/<preset>/<base>__<mtime>__<size>.<ext>——mtime+size 进键
+//     ⇒ 源变更天然失效，免淘汰逻辑（残留整体手删，文档化）
+//   · 渲染 = system() ffmpeg 绝对路径（launchd PATH 窄）+ tmp+mv 原子（4 worker 并发）
+//
+// 坑位对照：ffmpeg 单引号包裹 + ' 转义；sleep/bake 同步阻塞可接受（0.3-6s）；
+// g_preset 单点写（POST 端点）不扩 RMW 热点。
+
+import times
+import strings
+import dirs
+import files
+import ffi
+import jsons
+
+// ==================== 模块状态 ====================
+string g_data = "../data"
+int g_preset = 0                     // 全局预设（start 载入；set_preset 单点写）
+
+clib fxsys {
+    i32 system(str8 cmd)
+    i32 getpid()
+}
+thread_local var g_fxsys = null
+func sys(): fxsys {
+    if g_fxsys == null {
+        g_fxsys = ffi.load("/usr/lib/libSystem.B.dylib")
+    }
+    return g_fxsys as fxsys
+}
+
+// ==================== 预设表（multidir §2.4，0-clip 已验证）====================
+
+const int FX_COUNT = 7
+
+func fx_name(int p): string {
+    if p == 0 { return "原音" }
+    if p == 1 { return "重低音" }
+    if p == 2 { return "夜间" }
+    if p == 3 { return "人声清晰" }
+    if p == 4 { return "温暖" }
+    if p == 5 { return "现场感" }
+    if p == 6 { return "动态平衡" }
+    return "?"
+}
+
+// ffmpeg -af 参数（0 = 原音，短路不渲染）
+func fx_af(int p): string {
+    if p == 1 { return "volume=-4dB,bass=g=8:f=110,alimiter=limit=0.98" }
+    if p == 2 { return "loudnorm=I=-16:TP=-1.5:LRA=11" }
+    if p == 3 { return "highpass=f=90,equalizer=f=2500:t=q:w=1.2:g=3,volume=-3dB,alimiter=limit=0.98" }
+    if p == 4 { return "equalizer=f=180:t=q:w=1.5:g=2,equalizer=f=8000:t=q:w=1:g=2,volume=-3dB,alimiter=limit=0.98" }
+    if p == 5 { return "aecho=0.8:0.88:60:0.3,volume=-3dB,alimiter=limit=0.98" }
+    if p == 6 { return "dynaudnorm=f=200:g=15" }
+    return ""
+}
+
+// ==================== 全局预设（fx_prefs.json）====================
+
+func prefs_file(): string { return g_data + "/fx_prefs.json" }
+
+export func start(string datadir) {
+    g_data = datadir
+    if not dirs.exists(g_data) {
+        try { dirs.mkdir_p(g_data) } catch e { print("[fx] data 建失败: " + _str(e)) }
+    }
+    string cd = cache_dir()
+    if not dirs.exists(cd) {
+        try { dirs.mkdir_p(cd) } catch e { print("[fx] fx_cache 建失败: " + _str(e)) }
+    }
+    g_preset = 0
+    if files.exists(prefs_file()) {
+        try {
+            var d = jsons.decode(files.read(prefs_file()))
+            if d is Dict {
+                int p = _int((d as Dict).get("preset", 0))
+                if p >= 0 and p < FX_COUNT { g_preset = p }
+            }
+        } catch e { g_preset = 0 }
+    }
+    print("[fx] 就绪（缓存 " + cd + " · 当前预设 " + _str(g_preset) + " " + fx_name(g_preset) + "）")
+}
+
+export func cache_dir(): string { return g_data + "/fx_cache" }
+export func preset(): int { return g_preset }
+export func preset_name(): string { return fx_name(g_preset) }
+export func count(): int { return FX_COUNT }
+
+// 设置全局预设（POST 端点单点写；校验 0-6、落盘、更内存）
+export func set_preset(int p): bool {
+    if p < 0 or p >= FX_COUNT { return false }
+    g_preset = p
+    try {
+        files.write(prefs_file(), "{\"preset\": " + _str(p) + "}")
+    } catch e {
+        print("[fx] prefs 写失败: " + _str(e))
+    }
+    return true
+}
+
+// ==================== 渲染 ====================
+
+// shell 单引号转义（library_dirs 同款）
+func shq(string p): string {
+    string out = ""
+    int i = 0
+    while i < p.len() {
+        if p[i] == "'" { out = out + "'\\''" } else { out = out + p[i] }
+        i = i + 1
+    }
+    return out
+}
+
+// 缓存键：<preset>/<base>__<mtime>__<size>.<ext>（源变更天然失效）
+func cache_key(string fname, int p, int mtime, int size): string {
+    string stem = fname
+    string ext = "flac"
+    int dot = fname.find(".")
+    if dot > 0 {
+        stem = fname.slice(0, dot - 1)
+        ext = "flac"     // 输出统一 FLAC（D6 默认；codec 字段留 mp3 扩展位）
+    }
+    return _str(p) + "/" + stem + "__" + _str(mtime) + "__" + _str(size) + "." + ext
+}
+
+// 文件名（path 最后一段）
+func baseof(string p): string {
+    string s = p
+    int i = s.len() - 1
+    while i >= 0 {
+        if s[i] == "/" { return s.slice(i + 1, s.len() - 1) }
+        i = i - 1
+    }
+    return s
+}
+
+// 保证渲染：命中缓存或渲染完成 ⇒ {ok:true, url, codec, cached}
+// 失败 ⇒ {ok:false, error}。dirkey 用于 preset=0 的原生 URL 形态。
+export func ensure(string root, string dirkey, string name, int p): Dict {
+    if p < 0 or p >= FX_COUNT { return {ok: false, error: "bad_preset"} }
+    string full = dirs.join(root, name)
+    if not files.exists(full) { return {ok: false, error: "not_found"} }
+    // 原音短路：指回原生 URL（/music 或 /media），不渲染
+    if p == 0 {
+        if dirkey == "main" { return {ok: true, url: "/music/" + name, codec: "native", cached: true} }
+        return {ok: true, url: "/media/" + dirkey + "/" + name, codec: "native", cached: true}
+    }
+    var stt = dirs.stat(full)
+    string key = cache_key(name, p, stt.mtime, stt.size)
+    string dst = dirs.join(cache_dir(), key)
+    if files.exists(dst) {
+        return {ok: true, url: "/fx/" + key, codec: "flac", cached: true}
+    }
+    // <preset>/ 子目录后建（启动只建根；ffmpeg 不会自建目录 ⇒ 254 实锤坑）
+    string proot = dirs.join(cache_dir(), _str(p))
+    if not dirs.exists(proot) {
+        try { dirs.mkdir_p(proot) } catch e { print("[fx] 子目录建失败: " + _str(e)) }
+    }
+    // 渲染：ffmpeg 绝对路径 + tmp+mv 原子（tmp 带 pid 防 4 worker 同键互踩）
+    string af = fx_af(p)
+    string tmp = dst + "." + _str(sys().getpid()) + ".tmp"
+    string cmd = "/opt/homebrew/bin/ffmpeg -y -hide_banner -loglevel error" +
+        " -i '" + shq(full) + "'" +
+        " -af '" + shq(af) + "'" +
+        " -c:a flac -compression_level 8 -f flac '" + shq(tmp) + "'" +
+        " && mv '" + shq(tmp) + "' '" + shq(dst) + "'"
+    int rc = sys().system(cmd)
+    if rc != 0 or not files.exists(dst) {
+        if files.exists(tmp) { try { files.delete(tmp) } catch e { print("[fx] tmp 删失败") } }
+        return {ok: false, error: "render_failed", rc: rc}
+    }
+    return {ok: true, url: "/fx/" + key, codec: "flac", cached: false}
+}
+
+// ==================== 下载 done 烘焙（tasks.leno 调用）====================
+// 全局预设 ≠0 ⇒ 渲染（缺则渲）并返回 /fx/<key>；=0 ⇒ fallback（默认 /music/<base>）。
+// 渲染在管理线程同步做（0.3-6s 可接受）——**烘焙即保证 URL 存在**，
+// bridge 拿到的第一次播就命中（不然音箱首播吃 404）。
+// fallback：不烘焙时回的 URL——本地曲库任务传 /media/<dir>/<name>（默认 /music/ 只对主库成立）。
+export func bake_url(string fullpath, string fallback = ""): string {
+    int p = g_preset
+    string base = baseof(fullpath)
+    string fb = fallback
+    if fb == "" { fb = "/music/" + base }
+    if p == 0 { return fb }
+    if not files.exists(fullpath) { return fb }
+    var stt = dirs.stat(fullpath)
+    string key = cache_key(base, p, stt.mtime, stt.size)
+    string dst = dirs.join(cache_dir(), key)
+    if not files.exists(dst) {
+        string proot = dirs.join(cache_dir(), _str(p))
+        if not dirs.exists(proot) {
+            try { dirs.mkdir_p(proot) } catch e { print("[fx] 子目录建失败: " + _str(e)) }
+        }
+        string af = fx_af(p)
+        string tmp = dst + "." + _str(sys().getpid()) + ".tmp"
+        string cmd = "/opt/homebrew/bin/ffmpeg -y -hide_banner -loglevel error" +
+            " -i '" + shq(fullpath) + "'" +
+            " -af '" + shq(af) + "'" +
+            " -c:a flac -compression_level 8 -f flac '" + shq(tmp) + "'" +
+            " && mv '" + shq(tmp) + "' '" + shq(dst) + "'"
+        int rc = sys().system(cmd)
+        if rc != 0 or not files.exists(dst) {
+            if files.exists(tmp) { try { files.delete(tmp) } catch e { print("[fx] tmp 删失败") } }
+            print("[fx] 烘焙渲染失败（回 fallback）: " + base + " rc=" + _str(rc))
+            return fb
+        }
+    }
+    return "/fx/" + key
+}

@@ -1,0 +1,120 @@
+// server.leno — leyinbox-api 入口（M4：serveWorkers 线程池）
+//
+// 跑法（固定，模块解析靠 runtime/leno_module 与二进制同目录）：
+//   cd leyinbox-api && runtime/leno app/server.leno
+//
+// 配置：app/config.json（LenoConfig：默认值 < JSON < ENV LEYINBOX_*）
+//
+// 线程形态（http_server.leno:570-586 的纪律）：
+//   · worker 入口必须是**具名模块函数**（arity 2），内部自己 buildApp()
+//     （路由表存的 handler 闭包不能跨线程传 ⇒ app 只建在各 worker 自己的堆上）；
+//   · 模块级 var 是全线程一份**无锁**共享 ⇒ 任务状态走 tasks.leno 的快照文件单点化，
+//     g_cache 靠家庭单用户流量兜着（PLAN 决策：内存共享形态保留，见 PROGRESS）；
+//   · 停止：SIGTERM（默认处理，实测直接退）——api 侧有 /api/admin/shutdown 端点。
+
+import times
+import dirs
+import ffi
+import "Config" as config
+import "Result" as res
+import "HTTP" as http
+import "api.leno" as api
+import "tasks.leno" as tasks
+import "library_dirs.leno" as ldirs
+import "fx_preset.leno" as fx
+use config.Config
+use res.Result
+
+// worker 共用的库目录（configure 灌过；buildApp 里挂 /music 静态）
+func libdir_now(): string { return api.library_dir() }
+
+// 每个 worker 自己建 app（闭包不跨线程 ⇒ 只能这么来 ✓）
+func buildApp(): Dict {
+    var app = http.newApp()
+    http.routes(app, api.build_routes())
+    // M4：音乐库静态目录（Range→206、分块、ETag 内建；api.leno 的 file_url 直接对上）
+    http.static(app, "/music", libdir_now())
+    // S2：fx 缓存静态挂载（data/fx_cache 固定根；子目录后建无碍——静态按路径查）
+    http.static(app, "/fx", fx.cache_dir())
+    return app
+}
+
+// worker 入口（threads.start 白名单：int + Channel ✓）
+func http_worker(int idx, Channel conns) {
+    http.workerLoop(buildApp(), conns)
+}
+
+func split_sources(string s): Array[string] {
+    Array[string] out = []
+    import strings
+    for strings.split(s, ",") to v {
+        string t = v.trim()
+        if t != "" { out.add(t) }
+    }
+    return out
+}
+
+main()
+{
+    string cfg_path = "app/config.json"
+    var args = _args()
+    if args.len() > 0 { cfg_path = args[0] }
+
+    var r = config.load(cfg_path, "LEYINBOX")
+    if r.isErr() {
+        print("[致命] 读不到配置 " + cfg_path + "（ENV 前缀 LEYINBOX_）")
+        return
+    }
+    Config c = r.get()
+
+    string host = c.getStr("host", "0.0.0.0")
+    int port = c.getInt("port", 18080)
+    int workers = c.getInt("workers", 4)
+    string libdir = c.getStr("library_dir", "../library")
+    string datadir = c.getStr("data_dir", "../data")
+    int budget = c.getInt("probe_budget_ms", 8000)
+    string qual = c.getStr("default_quality", "flac")
+    string srcs = c.getStr("sources", "kuwo,kugou,netease,qq,yinyueku")
+
+    // config 里的相对路径以 app/ 为基准（script_dir = app/）；
+    // 绝对路径原样保留（app 内嵌托管时 ENV 灌 Application Support 路径）
+    import strings
+    if not strings.starts_with(libdir, "/") {
+        libdir = dirs.join(dirs.script_dir(), libdir)
+    }
+    if not strings.starts_with(datadir, "/") {
+        datadir = dirs.join(dirs.script_dir(), datadir)
+    }
+
+    api.configure(host, port, libdir, datadir, budget, split_sources(srcs), qual)
+
+    // S1 多目录曲库：data/library_dirs.json 是唯一真相；json 缺失才用
+    // config 的 library_dirs 首启种子（默认 ["../library"] ⇒ 与主库 realpath
+    // 相同被去重，等于空种子——library_dir 单值向后兼容）
+    // ⚠ 必须在 tasks.start_manager 之前——任务的落盘处 g_lib 以指针 effective_dir 为准
+    string dirseeds = c.getStr("library_dirs", "../library")
+    Array[string] seeds = []
+    for split_sources(dirseeds) to sd {
+        seeds.add(dirs.join(dirs.script_dir(), sd))
+    }
+    ldirs.start(datadir, libdir, seeds)
+
+    // 任务管理器（管理线程 + 快照；serveWorkers 之前起好，汇流通道全局就位）
+    tasks.start_manager(libdir, datadir, c.getInt("max_download_tasks", 2))
+
+    // S2 fx 链：fx_cache 启动 mkdir + fx_prefs.json 载入（serveWorkers 之前）
+    fx.start(datadir)
+
+    print("[启动] 端口 " + _str(port) + " · worker×" + _str(workers) +
+          " · 库 " + libdir + " · 源 " + srcs)
+
+    // 控制 app 只为 serveWorkers 的 running 标志（worker 各自建自己的）
+    print("[启动] LenoHTTP listening on http://" + host + ":" + _str(port))
+    var app = http.newApp()
+    var svr = http.serveWorkers(app, host, port, workers, http_worker)
+    if not (svr["ok"] as bool) {
+        print("[致命] serveWorkers 失败: " + _str(svr["err"]))
+        return
+    }
+    // serveWorkers 自带 accept 主循环（阻塞到进程死 / maxConns 用尽）
+}

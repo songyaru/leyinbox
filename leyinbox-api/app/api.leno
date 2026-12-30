@@ -1,0 +1,1218 @@
+// api.leno — leyinbox-api 的路由表 + 全部 handler（M1/M2 段）
+//
+// 端点（M1/M2）：
+//   GET /api/health   健康检查
+//   GET /api/search   多源搜索（q / limit / source / quality）
+//   GET /api/song     单首详情 + 直链试解析（ref）
+//   GET /api/lyric    歌词全文（ref）
+// M3/M4 再加：download / tasks×3 / music 静态 / player×3
+//
+// 组织：
+//   · 协议层全部复用 dl_engine（search_source / probe_rows_budget / directurl）
+//     —— 路线 A 的核心红利：搜索/补链/取链编排一行不重写。
+//   · ref = "<source>:<urlencode(id)>"，LLM 原样回传即可。
+//   · g_cache：ref → 搜索行（kugou 歌词要行内元数据；song/lyric 靠它找行）。
+//     单线程 serve 阶段无并发问题；M4 上 worker 时再议。
+//
+// 写法：struct 不用、行协议只在 dl_engine 边界出现，出口统一转 Dict（jsons.encode）。
+
+import times
+import strings
+import dirs
+import files
+import threads
+import ffi
+import "WebNet" as net
+import "HTTP" as http
+import "./dl_engine.leno" as eng
+import "./songrow.leno" as srow
+import "./kuwo_lyric.leno" as kuwo_lyric
+import "./netease_lyric.leno" as netease_lyric
+import "./kugou_lyric.leno" as kugou_lyric
+import "./qq_lyric.leno" as qq_lyric
+import "./yinyueku_lyric.leno" as yinyueku_lyric
+import "./thirdparty.leno" as thirdparty
+import "./tasks.leno" as tasks
+import "./dl_core.leno" as dlc
+import "./player_ctl.leno" as pctl
+import "./kuwo_core.leno" as kuwo_core
+import "./kugou_core.leno" as kugou_core
+import "./library_dirs.leno" as ldirs
+import "./fx_preset.leno" as fx
+import "./lrclib_lyric.leno" as lrclib
+import maths
+
+// ==================== 配置（server.leno 启动时灌一次）====================
+string g_host = "0.0.0.0"
+int g_port = 18080
+string g_library = "../library"
+string g_data = "../data"
+int g_probe_budget = 8000
+Array[string] g_sources = ["kuwo", "kugou", "netease", "qq", "yinyueku"]
+string g_default_quality = "flac"
+
+int g_start_sec = 0
+const string VERSION = "0.1.0"
+
+// ref → 搜索行缓存（搜索时写入；song/lyric 读取）
+Dict[string, Array[string]] g_cache = {}
+
+export func configure(string host, int port, string library, string data,
+                      int budget, Array[string] sources, string quality) {
+    g_host = host
+    g_port = port
+    g_library = library
+    g_data = data
+    g_probe_budget = budget
+    g_sources = sources
+    g_default_quality = quality
+    g_start_sec = _int(times.now())
+}
+
+// server.leno 挂 /music 静态目录时读库路径（configure 之后灌好 ✓）
+export func library_dir(): string { return g_library }
+
+// 自杀信号（admin/shutdown 用）：system + getpid 都在 libSystem（player_ctl 同通路）
+clib selfsys {
+    i32 getpid()
+    i32 system(str8 cmd)
+}
+thread_local var g_selfsys = null
+func selfsys_lib(): selfsys {
+    if g_selfsys == null {
+        g_selfsys = ffi.load("/usr/lib/libSystem.B.dylib")
+    }
+    return g_selfsys as selfsys
+}
+
+// R1（FX 修复轮）：worker 侧 dbg 打印即冲——与 tasks.leno io_flush 同款教训
+// （stdout 块缓冲吞死因/排障痕迹）。句柄 thread_local：worker 线程写模块级槽
+// 跨堆写被 VM 拒（记忆档案 #8-9 同坑，selfsys 同款修法）。
+clib dbgstdio {
+    i32 fflush(Ptr[u8] h)
+}
+thread_local var g_dbgstdio = null
+func ldbg(string s) {
+    print(s)
+    if g_dbgstdio == null {
+        g_dbgstdio = ffi.load("/usr/lib/libSystem.B.dylib")
+    }
+    try { (g_dbgstdio as dbgstdio).fflush(null) } catch e { return }   // 刷失败=放弃（print 已出）
+}
+
+// ==================== 工具 ====================
+
+// 安全文件名：直接转发 kuwo 原件 sanitizefilename（替换表 + trim）
+// ——与 dl_core 拼落盘名同口径，消掉双实现的分叉（审查建议⑦）
+func safe_name(string raw): string {
+    return kuwo_core.sanitizefilename(raw)
+}
+
+// 时长双形态：行里的 duration 是秒数字符串（各源统一）⇒ 秒数 + "m:ss" 文本
+func dur_sec(string d): int {
+    int n = 0
+    int i = 0
+    while i < d.len() {
+        string c = d[i]
+        if c < "0" or c > "9" { break }
+        n = n * 10 + (_int(c))
+        i = i + 1
+    }
+    return n
+}
+
+func dur_text(int sec): string {
+    if sec <= 0 { return "" }
+    int m = sec / 60
+    int s = sec - m * 60
+    if s < 10 { return _str(m) + ":0" + _str(s) }
+    return _str(m) + ":" + _str(s)
+}
+
+// ref 编码：<source>:<urlencode(id)>
+func ref_of(Array[string] row): string {
+    return eng.srcid(row) + ":" + net.urlEncode(srow.rowid(row))
+}
+
+// ref 解码：第一个 ":" 前是源，后面整体 urldecode（id 里的 # : 都已编码）
+// 返回 [src, id]；两者皆空 = 解析失败
+func ref_split(string ref): Array[string] {
+    int i = 0
+    while i < ref.len() {
+        if ref[i] == ":" {
+            string src = ref.slice(0, i - 1)
+            string id = net.urlDecode(ref.slice(i + 1, ref.len() - 1))
+            if src != "" and id != "" { return [src, id] }
+            return ["", ""]
+        }
+        i = i + 1
+    }
+    return ["", ""]
+}
+
+// 行 → songs[] 元素（PLAN.md §2.1 的形态）
+func row_to_song(Array[string] row, int idx, string qual): Dict {
+    int sec = dur_sec(srow.rowduration(row))
+    string ext = srow.rowext(row)
+    if ext == "" { ext = "flac" }
+    string name = srow.rowname(row)
+    string artist = srow.rowartist(row)
+    string local = ""
+    string cand = g_library + "/" + safe_name(name + " - " + artist) + "." + ext
+    if files.exists(cand) { local = cand }
+    return {
+        ref: ref_of(row),
+        index: idx,
+        title: name,
+        artist: artist,
+        album: srow.rowalbum(row),
+        duration_sec: sec,
+        duration_text: dur_text(sec),
+        format: ext,
+        quality: qual,
+        size_bytes: srow.rowbytes(row),
+        size_text: srow.rowsizetext(row),
+        source: eng.srcid(row),
+        download: eng.has_size(row),
+        local_path: local
+    }
+}
+
+// 错误包络（PLAN.md §2.2 的错误码 → HTTP 状态同步）
+func fail(string code, int http_code, string msg, string hint): Dict {
+    if hint == "" {
+        return http.jsonStatus(http_code, {ok: false, error: code, message: msg})
+    }
+    return http.jsonStatus(http_code, {ok: false, error: code, message: msg, hint: hint})
+}
+
+func bad_param(string msg): Dict { return fail("bad_param", 400, msg, "必填参数见各端点定义") }
+
+// ==================== handler ====================
+
+// GET /api/health
+func h_health(Dict req): Dict {
+    // tokens 读快照计数（审查发现③：原来是硬编码 0；API 侧只读快照本来就是纪律）
+    int n_running = 0
+    int n_done = 0
+    for tasks.read_tasks() to t {
+        string s0 = _str(t.get("state", ""))
+        if s0 == "queued" or s0 == "resolving" or s0 == "downloading" or s0 == "cancelling" {
+            n_running = n_running + 1
+        }
+        if s0 == "done" { n_done = n_done + 1 }
+    }
+    // S1：dirs 摘要（key/path/available/count）
+    Array[Dict] dsum = []
+    for ldirs.list_dirs() to d {
+        string key = _str(d.get("key", ""))
+        string path = _str(d.get("path", ""))
+        dsum.add({key: key, path: path, available: dirs.exists(path)})
+    }
+    // R1：管理线程心跳（tasks.leno 每轮消息写 data/.heartbeat）——
+    // 有活跃任务且 age>60s ⇒ stale（管理线程死了/卡了；idle 无消息属正常不标）
+    int hb_age = -1
+    bool hb_stale = false
+    string hb_s = ""
+    try {
+        string hbf = g_data + "/.heartbeat"
+        if files.exists(hbf) { hb_s = files.read(hbf).trim() }
+    } catch e { hb_s = "" }
+    if hb_s != "" {
+        int hb_ts = 0
+        try { hb_ts = _int(hb_s) } catch e { hb_ts = 0 }
+        if hb_ts > 0 {
+            hb_age = _int(times.now()) - hb_ts
+            if n_running > 0 and hb_age > 60 { hb_stale = true }
+        }
+    }
+    return http.json({
+        ok: true,
+        version: VERSION,
+        uptime_sec: _int(times.now()) - g_start_sec,
+        library_dir: g_library,
+        download_dir: ldirs.effective_dir(),
+        download_key: ldirs.effective_key(),
+        library_dirs: {count: dsum.len(), items: dsum},
+        tokens: {tasks_running: n_running, tasks_done: n_done},
+        manager: {heartbeat_age_sec: hb_age, stale: hb_stale},
+        sources: g_sources
+    })
+}
+
+// ==================== 本地源（source=local）====================
+// 本地曲库当第六源（音箱网络源全挂时的兜底）：扫主库+登记目录，按「曲名 - 歌手.扩展名」
+// 文件名解析匹配。行与网络源同 songrow 十字段契约：
+//   row[0] = "dir/name"（ref 的 id 段：local:<urlencode>）   row[9] = 全路径
+// ref → h_download 不走 g_cache（多 worker 各自一份，跨 worker 必 404）⇒ 直接按盘拼行
+// → tasks.submit(src=local) → 管理线程就地 done（tasks.leno local_finish）
+// → file_url = /media/dir/name（fx 预设 ≠0 时同网络任务烘焙 /fx/<key>）。
+
+func local_ext(string fname): string {
+    int dot = fname.find(".")
+    if dot > 0 { return fname.slice(dot + 1, fname.len() - 1).to_lower() }
+    return ""
+}
+
+// "七里香 - 周杰伦.flac" → ["七里香", "周杰伦"]；没有「 - 」⇒ [全名, ""]
+func local_stem_split(string fname): Array[string] {
+    string stem = fname
+    int dot = fname.find(".")
+    if dot > 0 { stem = fname.slice(0, dot - 1) }
+    int dash = stem.find(" - ")
+    if dash < 0 { return [stem, ""] }
+    return [stem.slice(0, dash - 1), stem.slice(dash + 3, stem.len() - 1)]
+}
+
+// 歌手电台后缀剥离：「李健 的歌」→「李健」（bridge 模式判据 *的歌*/*歌曲* 同口径）
+func local_strip(string q): string {
+    Array[string] sufs = []
+    sufs.add(" 的歌儿")
+    sufs.add(" 的歌")
+    sufs.add("的歌儿")
+    sufs.add("的歌")
+    sufs.add(" 歌曲")
+    sufs.add("歌曲")
+    string prev = ""
+    while q != prev {
+        prev = q
+        for sufs to suf {
+            if q.len() > suf.len() and q.slice(q.len() - suf.len(), q.len() - 1) == suf {
+                q = q.slice(0, q.len() - suf.len() - 1).trim()
+            }
+        }
+    }
+    return q
+}
+
+// 评分：空格分词、每词都要命中歌名或歌手（AND，match_filter 同口径）；
+// 歌名命中 +2 / 歌手命中 +1 / 歌名全等 +10。ql 须先转小写传入。
+func local_score(string title, string artist, string ql): int {
+    if ql == "" { return 0 }
+    string tl = title.to_lower()
+    string al = artist.to_lower()
+    string qn = ql.replace("　", " ")
+    Array[string] words = strings.split(qn, " ")
+    int score = 0
+    for words to w {
+        string one = _str(w).trim()
+        if one == "" { continue }
+        bool th = tl.find(one) >= 0
+        bool ah = al.find(one) >= 0
+        if not (th or ah) { return 0 }
+        if th { score = score + 2 } else { score = score + 1 }
+    }
+    if tl == qn { score = score + 10 }
+    return score
+}
+
+// 扫描 + 匹配 + 桶排序（分数降序、同分保持扫描序）+ 截断
+func local_rows(string q, int limit): Array[Array[string]] {
+    string ql = local_strip(q).trim().to_lower()
+    Array[Dict[string, any]] scanned = []
+    for ldirs.scan_dir(g_library, "main") to r { scanned.add(r) }
+    for ldirs.list_dirs() to d {
+        string path = _str(d.get("path", ""))
+        if dirs.exists(path) {
+            for ldirs.scan_dir(path, _str(d.get("key", ""))) to r { scanned.add(r) }
+        }
+    }
+    Array[Array[string]] cands = []
+    Array[int] scores = []
+    for scanned to r {
+        string name = _str(r.get("name", ""))
+        if name == "" or strings.starts_with(name, "@") { continue }   // 半截文件
+        string ext = local_ext(name)
+        if ext == "" { continue }
+        Array[string] ta = local_stem_split(name)
+        int sc = local_score(ta[0], ta[1], ql)
+        if sc <= 0 { continue }
+        string dirkey = _str(r.get("dir", ""))
+        string full = _str(r.get("path", ""))
+        var stt = dirs.stat(full)
+        Array[string] row = [dirkey + "/" + name, ta[0], ta[1], "", "", ext,
+                             kugou_core.fmtsize(stt.size), _str(stt.size), "local", full]
+        cands.add(row)
+        scores.add(sc)
+    }
+    // 桶排序（分数是小整数 ⇒ 免交换原地排；同桶按扫描序 = 稳定）
+    int maxs = 0
+    for scores to s { if s > maxs { maxs = s } }
+    Array[Array[string]] out = []
+    int b = maxs
+    while b >= 1 {
+        int i = 0
+        while i < cands.len() {
+            if scores[i] == b { out.add(cands[i]) }
+            i = i + 1
+        }
+        b = b - 1
+    }
+    if out.len() > limit {
+        Array[Array[string]] capped = []
+        for 0:limit - 1 to i { capped.add(out[i]) }
+        return capped
+    }
+    return out
+}
+
+// POST /api/download 带 ref=local:<dir>/<name> ⇒ 按盘拼行提交任务（管理线程就地 done）
+func local_download(string ref, string id): Dict {
+    int slash = id.find("/")
+    if slash <= 0 or slash >= id.len() - 1 {
+        return bad_param("local ref 缺 dir/name（应为 local:<dir>/<name>）")
+    }
+    string dirkey = id.slice(0, slash - 1)
+    string name = id.slice(slash + 1, id.len() - 1)
+    string root = ""
+    if dirkey == "main" { root = g_library } else { root = ldirs.root_for(dirkey) }
+    if root == "" { return fail("dir_not_found", 404, "没有这个目录: " + dirkey, "看 GET /api/library 的 dirs") }
+    string full = dirs.join(root, name)
+    if not files.exists(full) { return fail("not_found", 404, "本地文件不在了", "重扫 GET /api/library 或重搜") }
+    var stt = dirs.stat(full)
+    Array[string] ta = local_stem_split(name)
+    string ext = local_ext(name)
+    Array[string] row = [id, ta[0], ta[1], "", "", ext,
+                         kugou_core.fmtsize(stt.size), _str(stt.size), "local", full]
+    string base = safe_name(ta[0] + " - " + ta[1])
+    if base == "" { return fail("not_found", 404, "歌名/歌手为空，拼不出文件名", "") }
+    // lyric=false：本地词的歌词走 /api/lyric/local（盘上 sidecar），任务侧不取词
+    Dict task = tasks.submit(ref, "local", ta[0], ta[1], base, row, false)
+    return http.json({ok: true, task: public_task(task)})
+}
+
+// GET /api/search?q=…&limit=10&source=all&quality=flac
+func h_search(Dict req): Dict {
+    string q = http.query(req, "q", "").trim()
+    if q == "" { return bad_param("缺少 q") }
+    if q.len() > 120 { return bad_param("q 过长") }
+
+    int limit = 10
+    try { limit = _int(http.query(req, "limit", "10")) } catch e { limit = 10 }
+    if limit < 1 { limit = 1 }
+    if limit > 30 { limit = 30 }
+
+    string qual = http.query(req, "quality", g_default_quality)
+    string src_param = http.query(req, "source", "all").trim()
+
+    Array[string] srcs = []
+    if src_param == "" or src_param == "all" {
+        srcs = g_sources
+    } else {
+        for strings.split(src_param, ",") to s {
+            string v = s.trim()
+            if v != "" { srcs.add(v) }
+        }
+    }
+
+    int t0 = _int(times.ms())
+    Array[Array[string]] rows = []
+    int src_fail = 0
+    bool had_net = false
+    for srcs to src {
+        if src == "local" {
+            // 本地源：扫目录匹配，无网络请求无 channel
+            for local_rows(q, limit) to lr { rows.add(lr) }
+            continue
+        }
+        had_net = true
+        // 进度 channel 用来区分「源挂了」与「空结果」（serror 消息）
+        var ch = threads.channel(16)
+        Array[Array[string]] r = []
+        try {
+            r = eng.search_source(src, q, limit, ch)
+        } catch e {
+            src_fail = src_fail + 1
+            continue
+        }
+        // 排空进度消息，看有没有 serror
+        bool had_error = false
+        while true {
+            var m = ch.try_receive()
+            if m is null { break }
+            if m is Array => arr {
+                if arr.len() > 0 and arr[0] == "serror" { had_error = true }
+            }
+        }
+        if had_error and r.len() == 0 { src_fail = src_fail + 1 }
+        for r to row { rows.add(row) }
+    }
+
+    // 第三方补链（串行带预算；PLAN §8 #2 兜底口径）——纯本地源跳过（行里没有可补的链）
+    if had_net and rows.len() > 0 {
+        try { rows = eng.probe_rows_budget(rows, g_probe_budget) }
+        catch e { print("[search] 第三方补链失败，保留官方行: " + _str(e)) }
+    }
+
+    // 转 songs[]（全部保留：无体积的行 download=false 如实标注）+ 写缓存 + 截断
+    Array[Dict] songs = []
+    int idx = 0
+    for rows to row {
+        songs.add(row_to_song(row, idx + 1, qual))
+        g_cache.set(ref_of(row), row)
+        idx = idx + 1
+    }
+    if songs.len() > limit {
+        Array[Dict] capped = []
+        for 0:limit - 1 to i { capped.add(songs[i]) }
+        songs = capped
+    }
+
+    int elapsed = _int(times.ms()) - t0
+    bool all_failed = songs.len() == 0 and src_fail > 0 and src_fail == srcs.len()
+    if all_failed {
+        return fail("upstream", 502, "全部音源搜索失败", "换 source 单源重试，或稍后再试")
+    }
+    return http.json({ok: true, query: q, count: songs.len(), elapsed_ms: elapsed, songs: songs})
+}
+
+// GET /api/song?ref=…
+func h_song(Dict req): Dict {
+    string ref = http.query(req, "ref", "").trim()
+    if ref == "" { return bad_param("缺少 ref") }
+    Array[string] parts = ref_split(ref)
+    string src = parts[0]
+    string id = parts[1]
+    if src == "" { return bad_param("ref 格式不对（应为 <source>:<id>）") }
+    var row = g_cache.get(ref, null)
+    // R3 加固版：竞态面有两种实测形态——null（原 5 处栈）与 **object 非 Array**
+    //（修复轮实抓：rowext ← h_song 炸「类型 object 上不存在方法 'len'」）。
+    // is Array 一石二鸟：null 与非 Array 全拦（as 收窄对 object 不生效，不能只判 null）
+    if not (row is Array) {
+        return fail("not_found", 404, "缓存行损坏（并发读竞态）", "重调 /api/search 刷新缓存")
+    }
+    Array[string] crow = row as Array[string]
+
+    // 直链试解析：R4 行内 rowurl 优先（kugou 502 旧账修法——官方 directurl 对这些 id
+    // 回空，任务路径一直用 rowurl 是绿的；详情端点一行复活）→ 官方三级链 → 第三方兜底
+    string direct = srow.rowurl(crow)
+    if direct == "" {
+        try {
+            var client = net.createClient()
+            eng.preparefor(client, src)
+            client.setTimeout(10000)
+            client.setSSLVerify(false, false)
+            direct = eng.directurl(client, src, id)
+            if direct == "" {
+                var t = thirdparty.resolve(client, src, id)
+                if t.len() > 0 { direct = t[0] }
+            }
+            client.close()
+        } catch e {
+            direct = ""
+        }
+    }
+
+    Dict song = row_to_song(crow, 1, srow.rowext(crow))
+    song.set("direct_url", direct)
+    if direct == "" {
+        return fail("resolve_failed", 502, "官方与第三方取链都失败", "换 quality 或稍后再试")
+    }
+    return http.json({ok: true, song: song})
+}
+
+// GET /api/lyric?ref=…
+func h_lyric(Dict req): Dict {
+    string ref = http.query(req, "ref", "").trim()
+    if ref == "" { return bad_param("缺少 ref") }
+    Array[string] parts = ref_split(ref)
+    string src = parts[0]
+    string id = parts[1]
+    if src == "" { return bad_param("ref 格式不对（应为 <source>:<id>）") }
+    var crow = g_cache.get(ref, null)
+
+    string text = ""
+    switch src {
+        case "kuwo" {
+            text = kuwo_lyric.fetchlyric(id)
+        }
+        case "netease" {
+            text = netease_lyric.fetchlyric(id)
+        }
+        case "qq" {
+            text = qq_lyric.fetchlyric(id)
+        }
+        case "yinyueku" {
+            text = yinyueku_lyric.fetchlyric(id)
+        }
+        case "kugou" {
+            // 酷我歌词要行内元数据（hash/歌名/歌手/时长）⇒ 必须命中缓存
+            // R3 加固版：is Array 拦 null 与 object 两形态（同 h_song 注）
+            if not (crow is Array) {
+                return fail("no_lyric", 404, "酷我歌词需要搜索缓存（或缓存行竞态损坏）", "重调 /api/search 刷新缓存")
+            }
+            Array[string] row = crow as Array[string]
+            text = kugou_lyric.fetchlyric(id, srow.rowname(row), srow.rowartist(row), srow.rowduration(row))
+        }
+        default {
+            return bad_param("未知音源 " + src)
+        }
+    }
+
+    if text.len() == 0 {
+        return fail("no_lyric", 404, src + " 没取到歌词", "换一首试试，或核对 ref")
+    }
+    return http.json({ok: true, source: src, chars: text.len(), text: text})
+}
+
+// ==================== M3：下载任务 ====================
+
+// POST /api/download  (form/json: ref、quality 可选、lyric 默认 true)
+func h_download(Dict req): Dict {
+    string ref = http.formValue(req, "ref", "")
+    if ref == "" { ref = http.query(req, "ref", "") }
+    if ref == "" { return bad_param("缺少 ref") }
+    string src = ""
+    string id = ""
+    Array[string] parts = ref_split(ref)
+    src = parts[0]
+    id = parts[1]
+    if src == "" { return bad_param("ref 格式不对（应为 <source>:<id>）") }
+
+    // 本地源：id = "dir/name"，文件在盘 ⇒ 不走 g_cache，按盘拼行直接提交
+    if src == "local" {
+        return local_download(ref, id)
+    }
+
+    var crow = g_cache.get(ref, null)
+    if not (crow is Array) {   // R3 加固版：is Array 拦 null 与 object 两形态（同 h_song 注）
+        return fail("not_found", 404, "缓存行损坏（并发读竞态）", "重调 /api/search 刷新缓存")
+    }
+    Array[string] row = crow as Array[string]
+
+    bool lyric = true
+    string lv = http.formValue(req, "lyric", "true")
+    if lv == "false" or lv == "0" { lyric = false }
+
+    string base = safe_name(srow.rowname(row) + " - " + srow.rowartist(row))
+    if base == "" { return fail("not_found", 404, "歌名/歌手为空，拼不出文件名", "") }
+
+    Dict task = tasks.submit(ref, src, srow.rowname(row), srow.rowartist(row), base, row, lyric)
+    return http.json({ok: true, task: public_task(task)})
+}
+
+// GET /api/tasks?state=active|all
+func h_tasks(Dict req): Dict {
+    string st = http.query(req, "state", "active")
+    Array[Dict] all = tasks.read_tasks()
+    Array[Dict] out = []
+    for all to t {
+        if st == "all" {
+            out.add(t)
+        } else {
+            string s0 = _str(t.get("state", ""))
+            if s0 == "queued" or s0 == "resolving" or s0 == "downloading" or s0 == "cancelling" {
+                out.add(t)
+            }
+        }
+    }
+    return http.json({ok: true, tasks: out})
+}
+
+// GET /api/tasks/:id
+func h_task_detail(Dict req): Dict {
+    Dict p = req["params"] as Dict
+    string id = _str(p.get("id", ""))
+    if id == "" { return bad_param("缺少 id") }
+    for tasks.read_tasks() to t {
+        if _str(t.get("id", "")) == id { return http.json({ok: true, task: t}) }
+    }
+    return fail("task_not_found", 404, "没有这个任务", "看 GET /api/tasks")
+}
+
+// POST /api/tasks/:id/cancel
+func h_task_cancel(Dict req): Dict {
+    Dict p = req["params"] as Dict
+    string id = _str(p.get("id", ""))
+    if id == "" { return bad_param("缺少 id") }
+    // 快照只读预检：终态直接 409，不进管理器（审查发现④：done 记录不被翻成 failed；
+    // 管理器里的兜底分支保留——预检与取消之间状态刚好迁移的窄窗）
+    for tasks.read_tasks() to t {
+        if _str(t.get("id", "")) == id {
+            string s0 = _str(t.get("state", ""))
+            if s0 == "done" or s0 == "failed" or s0 == "cancelled" {
+                return fail("bad_state", 409,
+                    "任务 " + id + " 已是终态：" + s0 + "，不可取消",
+                    "可取消的是 queued/resolving/downloading/cancelling")
+            }
+            break
+        }
+    }
+    bool sent = tasks.cancel(id)
+    if not sent { return fail("bad_state", 409, "管理器没起来", "") }
+    return http.json({ok: true, task: {id: id, state: "cancelling"}})
+}
+
+// 内部任务 → 对外形态（去掉 _job/_cmd）
+func public_task(Dict task): Dict {
+    Dict[string, any] p = {}
+    for task.keys() to k {
+        string key = _str(k)
+        if key != "_job" and key != "_cmd" { p.set(key, task.get(key, "")) }
+    }
+    return p
+}
+
+// ==================== M4：播放控制 + 停机 ====================
+
+// POST /api/player/play  (form: ref)
+// 库里有 ⇒ afplay 直接播；没有 ⇒ 顺手提交下载任务，播第二次（下完再调即真播）
+func h_player_play(Dict req): Dict {
+    string ref = http.formValue(req, "ref", "")
+    if ref == "" { ref = http.query(req, "ref", "") }
+    if ref == "" { return bad_param("缺少 ref") }
+    Array[string] parts = ref_split(ref)
+    string src = parts[0]
+    if src == "" { return bad_param("ref 格式不对（应为 <source>:<id>）") }
+    var crow = g_cache.get(ref, null)
+    if not (crow is Array) {   // R3 加固版：is Array 拦 null 与 object 两形态（同 h_song 注）
+        return fail("not_found", 404, "缓存行损坏（并发读竞态）", "重调 /api/search 刷新缓存")
+    }
+    Array[string] row = crow as Array[string]
+    string base = safe_name(srow.rowname(row) + " - " + srow.rowartist(row))
+    if base == "" { return fail("not_found", 404, "歌名/歌手为空，拼不出文件名", "") }
+
+    string local = dlc.find_local(g_library, base)
+    if local == "" {
+        // 库里没有 ⇒ 先下载再播（download 提交后任务 done 时落 find_local 同款名字）
+        Dict task = tasks.submit(ref, src, srow.rowname(row), srow.rowartist(row), base, row, true)
+        return http.json({ok: true, playing: false, pid: 0, downloaded: false,
+                          task: public_task(task),
+                          hint: "库里没有，已提交下载；任务 done 后再 play 一次即真播"})
+    }
+    int pid = pctl.play(local, g_data)
+    if pid <= 0 { return fail("bad_state", 502, "afplay 起不来", "确认文件存在/可执行") }
+    return http.json({ok: true, playing: true, pid: pid, path: local, downloaded: true})
+}
+
+// POST /api/player/stop
+func h_player_stop(Dict req): Dict {
+    bool stopped = pctl.stop(g_data)
+    return http.json({ok: true, stopped: stopped})
+}
+
+// GET /api/player/status
+func h_player_status(Dict req): Dict {
+    return http.json({
+        ok: true,
+        playing: pctl.is_playing(g_data),
+        pid: pctl.current_pid(g_data),
+        path: pctl.current_path(g_data)
+    })
+}
+
+// POST /api/admin/shutdown —— 延迟 SIGTERM（响应先回，0.3s 后杀自己；坑 #7 的端点解法）
+func h_admin_shutdown(Dict req): Dict {
+    selfsys s = selfsys_lib()
+    int pid = s.getpid()
+    // sleep 后台派生 ⇒ handler 立刻返回，主循环等 SIGTERM 到
+    s.system("( sleep 0.3; kill -TERM " + _str(pid) + " ) >/dev/null 2>&1 &")
+    return http.json({ok: true, pid: pid, signal: "SIGTERM", delay_ms: 300})
+}
+
+// ==================== S1：本地目录曲库（feature-plan v2 §2.1/§3-S1）====================
+
+// GET /api/library —— 合并列表：dirs 摘要 + songs（main + 各登记目录）
+func h_library(Dict req): Dict {
+    Array[Dict] dsum = []
+    Array[Dict] songs = []
+
+    // main：library_dir 本体（key 固定 "main"，不进 g_dirs）
+    Array[Dict[string, any]] main_rows = ldirs.scan_dir(g_library, "main")
+    for main_rows to r { songs.add(song_pub(r)) }
+    dsum.add(dir_pub("main", g_library, files.exists(g_library), main_rows.len()))
+
+    // 登记目录：逐个扫（live 真相；json 里的 count 只作登记时快照）
+    for ldirs.list_dirs() to d {
+        string key = _str(d.get("key", ""))
+        string path = _str(d.get("path", ""))
+        bool avail = dirs.exists(path)
+        Array[Dict[string, any]] rows = []
+        if avail { rows = ldirs.scan_dir(path, key) }
+        for rows to r { songs.add(song_pub(r)) }
+        dsum.add(dir_pub(key, path, avail, rows.len()))
+    }
+    return http.json({ok: true, dirs: dsum, count: songs.len(), songs: songs})
+}
+
+// songs 行 → 对外形态（scan_dir 已给全字段，转 any-Dict 供 json 编码统一）
+func song_pub(Dict[string, any] r): Dict {
+    Dict[string, any] p = {}
+    for r.keys() to k {
+        string key = _str(k)
+        p.set(key, r.get(key, ""))
+    }
+    return p
+}
+
+// dirs 摘要行
+func dir_pub(string key, string path, bool avail, int cnt): Dict {
+    return {key: key, name: base_name(path), path: path, available: avail, count: cnt}
+}
+
+// 路径最后一段（目录显示名）
+func base_name(string p): string {
+    string s = p
+    while s.len() > 1 and s.slice(s.len() - 1, s.len() - 1) == "/" {
+        s = s.slice(0, s.len() - 2)
+    }
+    int i = s.len() - 1
+    while i >= 0 {
+        if s[i] == "/" { return s.slice(i + 1, s.len() - 1) }
+        i = i - 1
+    }
+    return s
+}
+
+// POST /api/library/dirs  (form: path=…)
+func h_library_dirs_add(Dict req): Dict {
+    string p = http.formValue(req, "path", "")
+    if p == "" { p = http.query(req, "path", "") }
+    if p == "" { return bad_param("缺少 path") }
+    Dict r = ldirs.add_dir(p)
+    // add_dir 失败形态是裸字面量 Dict（ok/code/error/message）——必须映射回
+    // fail()，直接 return 会被 normalize 吞成 200 空体 ✗
+    if _str(r.get("ok", "")) != "true" {
+        string code_s = _str(r.get("error", ""))
+        int code = 400
+        try { code = _int(r.get("code", 400)) } catch e { code = 400 }
+        if code < 400 or code > 599 { code = 400 }
+        return fail(code_s, code, _str(r.get("message", "")), "path 用绝对路径")
+    }
+    // D5 主触发：登记成功 → 后台批量补词（有词跳过，幂等）
+    string newkey = _str(r.get("key", ""))
+    schedule_fill(newkey)
+    return http.json({ok: true, dir: {
+        key: newkey, path: _str(r.get("path", "")),
+        count: _int(r.get("count", 0))}})
+}
+
+// POST /api/library/dirs/remove  (form: key=…)
+func h_library_dirs_remove(Dict req): Dict {
+    string key = http.formValue(req, "key", "")
+    if key == "" { key = http.query(req, "key", "") }
+    if key == "" { return bad_param("缺少 key") }
+    // 当前下载目录拒删：删了指针就悬空（客户端也不给按，这是服务端兜底）
+    if key != "main" and ldirs.effective_key() == key {
+        return fail("download_dir", 409,
+                   "「" + key + "」是当前下载目录，先换到别的目录再删",
+                   "设置 → 下载目录")
+    }
+    if not ldirs.remove_dir(key) {
+        return fail("dir_not_found", 404, "没有这个目录: " + key, "看 GET /api/library 的 dirs")
+    }
+    return http.json({ok: true, key: key})
+}
+
+// POST /api/config/download-dir  (form: path=…)
+// 切换下载目录指针：ldirs 做校验+登记+落盘指针；管理线程更 g_lib（零文件搬运——
+// 已提交任务按快照 libdir 写完原目录；新歌立刻落新目录且经登记目录可见可播）
+func h_download_dir_set(Dict req): Dict {
+    string p = http.formValue(req, "path", "")
+    if p == "" { p = http.query(req, "path", "") }
+    if p == "" { return bad_param("缺少 path") }
+    Dict r = ldirs.use_as_download(p)
+    if _str(r.get("ok", "")) != "true" {
+        string code_s = _str(r.get("error", ""))
+        int code = 400
+        try { code = _int(r.get("code", 400)) } catch e { code = 400 }
+        if code < 400 or code > 599 { code = 400 }
+        return fail(code_s, code, _str(r.get("message", "")), "path 用绝对路径")
+    }
+    var c = tasks.ctrl()
+    if c is Channel {
+        var ch = c as Channel
+        ch.send({cmd: "set_download_dir", path: ldirs.effective_dir()})
+    }
+    return http.json({ok: true, key: _str(r.get("key", "")), path: ldirs.effective_dir()})
+}
+
+// ==================== S1：/media/:dir/:name 文件服务 ====================
+// 参照 http_app 静态派发分支（304/206/200 分块）；主库 /music 静态原样不动。
+// 路由段数相等 ⇒ name 单段无 /；再挡一次 .. 双保险（§6 坑位 7）。
+
+// 音频 Content-Type（与 LenoMIME 同值；opus MIME 表没有 ⇒ 自填）
+func media_ct(string fname): string {
+    int dot = fname.find(".")
+    if dot < 0 { return "application/octet-stream" }
+    string ext = fname.slice(dot + 1, fname.len() - 1).to_lower()
+    if ext == "flac" { return "audio/flac" }
+    if ext == "mp3" { return "audio/mpeg" }
+    if ext == "m4a" { return "audio/mp4" }
+    if ext == "wav" { return "audio/wav" }
+    if ext == "ogg" { return "audio/ogg" }
+    if ext == "opus" { return "audio/opus" }
+    if ext == "aac" { return "audio/aac" }
+    return "application/octet-stream"
+}
+
+// 单段 Range 解析（http_app._parse_range 同逻辑本地拷贝——模块私有函数不可跨模块取）
+func media_range(string r, int size): Array[int] {
+    if not strings.starts_with(r, "bytes=") { return [] }
+    string spec = r.slice(6, r.len() - 1).trim()
+    int dash = spec.find("-")
+    if dash < 0 { return [] }
+    string a = spec.slice(0, dash - 1).trim()
+    string b = spec.slice(dash + 1, spec.len() - 1).trim()
+    int start = 0
+    int end = size - 1
+    try {
+        if a == "" {
+            if b == "" { return [] }
+            int n = _int(b)
+            if n <= 0 { return [] }
+            start = maths.maxi(size - n, 0)
+        } else {
+            start = _int(a)
+            if b != "" { end = _int(b) }
+        }
+    } catch e { return [] }
+    if start < 0 or end < start or start >= size { return [] }
+    end = maths.mini(end, size - 1)
+    return [start, end]
+}
+
+// GET /media/:dir/:name
+func h_media(Dict req): Dict {
+    Dict prm = req["params"] as Dict
+    string dkey = _str(prm.get("dir", ""))
+    string name = _str(prm.get("name", ""))
+    if name == "" { return bad_param("缺少 name") }
+    // 双保险：单段名不该含 / 或 ..（路由段数相等已保证，防御层）
+    if name == ".." or name == "." or strings.starts_with(name, "/") {
+        return bad_param("非法 name")
+    }
+    int i = 0
+    while i < name.len() {
+        if name[i] == "/" { return bad_param("非法 name") }
+        i = i + 1
+    }
+
+    // dir → 根
+    string root = ""
+    if dkey == "main" {
+        root = g_library
+    } else {
+        root = ldirs.root_for(dkey)
+    }
+    if root == "" {
+        return fail("dir_not_found", 404, "没有这个目录: " + dkey, "看 GET /api/library 的 dirs")
+    }
+    string full = dirs.join(root, name)
+    if not files.exists(full) {
+        return fail("not_found", 404, "没有这个文件", "看 GET /api/library")
+    }
+
+    // 文件服务（etag = size-mtime，与 http_static 同公式）
+    var stt = dirs.stat(full)
+    string etag = "\"" + _str(stt.size) + "-" + _str(stt.mtime) + "\""
+    string ct = media_ct(name)
+    int size = stt.size
+    Dict shs = {}
+    shs.set("ETag", etag)
+    shs.set("Accept-Ranges", "bytes")
+    Dict reqh = req["headers"] as Dict
+
+    // ① If-None-Match ⇒ 304（Last-Modified 不发：GMT 格式化在 LenoHTTP 内部模块，
+    //    ETag 单通道对 AVPlayer/桥接已够——文档化）
+    if reqh.has("if-none-match") {
+        string inm = (reqh.get("if-none-match", "") as string).trim()
+        if inm == etag {
+            return {status: 304, body: "", contentType: ct, headers: shs}
+        }
+    }
+    // ② Range ⇒ 206（file/offset/length 由 _write_response 分块读发）
+    if reqh.has("range") {
+        Array[int] rg = media_range(reqh.get("range", "") as string, size)
+        if rg.len() == 2 {
+            int s0 = rg[0]
+            int e0 = rg[1]
+            shs.set("Content-Range",
+                    "bytes " + _str(s0) + "-" + _str(e0) + "/" + _str(size))
+            return {status: 206, file: full, offset: s0, length: e0 - s0 + 1,
+                    contentType: ct, headers: shs}
+        }
+        shs.set("Content-Range", "bytes */" + _str(size))
+        return {status: 416, body: "", contentType: ct, headers: shs}
+    }
+    // ③ 200 全量（分块发，不整读内存——音频文件都 >256KB 级）
+    return {status: 200, file: full, offset: 0, length: size,
+            contentType: ct, headers: shs}
+}
+
+// ==================== S2：fx 音效链（feature-plan v2 §2.6/§3-S2）====================
+
+// dir → 根路径（h_media/h_fx 共用；main = g_library）
+func media_root(string dkey): string {
+    if dkey == "main" { return g_library }
+    return ldirs.root_for(dkey)
+}
+
+// name 单段防御（路由段数相等已保证，handler 再挡一次——与 h_media 同款双保险）
+func name_guard(string name): bool {
+    if name == "" or name == ".." or name == "." { return false }
+    if strings.starts_with(name, "/") { return false }
+    int i = 0
+    while i < name.len() {
+        if name[i] == "/" { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// GET /api/fx?dir=&name=&preset=（preset 缺省 = 全局）
+func h_fx(Dict req): Dict {
+    string dkey = http.query(req, "dir", "main").trim()
+    string name = http.query(req, "name", "").trim()
+    if dkey == "" { dkey = "main" }
+    if not name_guard(name) { return bad_param("缺少/非法 name") }
+    int preset = fx.preset()
+    string pv = http.query(req, "preset", "").trim()
+    if pv != "" {
+        try { preset = _int(pv) } catch e { preset = fx.preset() }
+    }
+    string root = media_root(dkey)
+    if root == "" { return fail("dir_not_found", 404, "没有这个目录: " + dkey, "看 GET /api/library 的 dirs") }
+    Dict r = fx.ensure(root, dkey, name, preset)
+    if _str(r.get("ok", "")) != "true" {
+        string err = _str(r.get("error", ""))
+        if err == "not_found" { return fail("not_found", 404, "没有这个文件", "看 GET /api/library") }
+        // R5：preset 越界是调用方参数错，不是渲染环境错——400 而非 502
+        if err == "bad_preset" {
+            return fail("bad_param", 400, "preset 越界（0-" + _str(fx.count() - 1) + "）", "看 GET /api/fx/preset")
+        }
+        return fail("render_failed", 502, "渲染失败: " + err, "看 ffmpeg 是否就位 /opt/homebrew/bin/ffmpeg")
+    }
+    return http.json({ok: true, url: _str(r.get("url", "")),
+                     codec: _str(r.get("codec", "")), cached: r.get("cached", false) as bool})
+}
+
+// GET /api/fx/preset
+func h_fx_preset_get(Dict req): Dict {
+    return http.json({ok: true, preset: fx.preset(), name: fx.preset_name()})
+}
+
+// POST /api/fx/preset  (form: preset=N)
+func h_fx_preset_set(Dict req): Dict {
+    string pv = http.formValue(req, "preset", "")
+    if pv == "" { pv = http.query(req, "preset", "") }
+    if pv == "" { return bad_param("缺少 preset") }
+    int p = 0
+    try { p = _int(pv) } catch e { return bad_param("preset 不是整数") }
+    if not fx.set_preset(p) { return bad_param("preset 越界（0-" + _str(fx.count() - 1) + "）") }
+    return http.json({ok: true, preset: fx.preset(), name: fx.preset_name()})
+}
+
+// ==================== S2：歌词新链路（§2.4/§2.5/§3-S2）====================
+
+// 「歌名 - 歌手」拆（第一个「 - 」拆；拆不出整串当歌名——合辑怪名走 LRCLIB duration 兜底）
+func split_ta(string base): Array[string] {
+    int i = base.find(" - ")
+    if i > 0 { return [base.slice(0, i - 1), base.slice(i + 3, base.len() - 1)] }
+    return [base, ""]
+}
+
+// sidecar 落盘（D4=A：写用户目录；只读回退=静默 false，内存态照显示）
+func save_sidecar(string path, string text): bool {
+    try { files.write(path, text); return files.exists(path) } catch e { return false }
+}
+
+// 取词核心（两触发点共用：/api/lyric/local 按需 + 登记批量补词）
+// 链：sidecar 命中 → kugou 先搜后查 → LRCLIB 兜底（v2 search→候选过滤→get/{id}）
+// dur 可空（批量补词没有客户端时长；空则 LRCLIB 不按 duration 过滤）
+func fetch_local_lyric(string dkey, string name, string dur): Dict {
+    string root = media_root(dkey)
+    if root == "" { return {ok: false, error: "dir_not_found"} }
+    if not name_guard(name) { return {ok: false, error: "bad_name"} }
+    string full = dirs.join(root, name)
+    if not files.exists(full) { return {ok: false, error: "file_not_found"} }
+
+    // base = 去扩展名；sidecar 名 = 音频 base + .lrc（不重拼「歌名 - 歌手」）
+    string stem = name
+    int dot = name.find(".")
+    if dot > 0 { stem = name.slice(0, dot - 1) }
+    string lrcpath = dirs.join(root, stem + ".lrc")
+
+    // ① sidecar 命中（缓存最快路径）
+    if files.exists(lrcpath) {
+        try {
+            string t = files.read(lrcpath).trim()
+            if t != "" { return {ok: true, text: t, source: "sidecar", saved: false} }
+        } catch e { ldbg("[lyric] sidecar 读失败: " + _str(e)) }
+    }
+
+    Array[string] ta = split_ta(stem)
+    string title = ta[0]
+    string artist = ta[1]
+
+    var client = net.createClient()
+    if client.isOk() {
+        // ② 主源：kugou 先搜后查（研究实测原唱最稳 0.27s）
+        // ⚠ 双必设（search_source 同款三件套）：setTimeout 不设 = 默认超时秒败；
+        //   setSSLVerify 不设 = kugou https 证书校验失败静默空（rows=0 实锤坑）
+        try { client.setTimeout(30000) } catch e { ldbg("[lyric] timeout 设失败") }
+        try { client.setSSLVerify(false, false) } catch e { ldbg("[lyric] ssl 设失败") }
+        try {
+            eng.preparefor(client, "kugou")
+            string q = title
+            if artist != "" { q = title + " " + artist }
+            Array[Array[string]] rows = kugou_core.searchrows(client, q, 10)
+            ldbg("[lyric][dbg] kugou q=" + q + " rows=" + _str(rows.len()))
+            int tried = 0
+            for rows to row {
+                if tried >= 3 { break }    // 最多试 3 条命中候选（防逐条 fetch 全表拖时长）
+                string rn = srow.rowname(row)
+                string ra = srow.rowartist(row)
+                // 命中判定（C4+R2 两级）：
+                // ① 歌名沾边：全等或双向 contains（C4 修「首条即取」拿错词）
+                // ② R2：歌手非空时要求歌手沾边——server.log 铁证 Creep (Abbey Road Live)
+                //    拿了 Jonas Blue《By Your Side》的词（rn 全等过了但 ra 裸奔）；
+                //    ra 空 = 无信息放行（与 LRCLIB 候选 ca=="" 同惯例）
+                if rn != "" and (rn == title or rn.has(title) or title.has(rn)) {
+                    bool aok = true
+                    if artist != "" and ra != "" {
+                        aok = ra == artist or ra.has(artist) or artist.has(ra)
+                    }
+                    if aok {
+                    tried = tried + 1
+                    string text = kugou_lyric.fetchlyric(srow.rowid(row), rn, ra, srow.rowduration(row))
+                    ldbg("[lyric][dbg] kugou cand " + rn + "/" + ra + " text=" + _str(text.len()))
+                    if text != "" {
+                        int sv = 0
+                        try { sv = kugou_lyric.savelyric_by(row, lrcpath) } catch e { sv = 0 }
+                        client.close()
+                        return {ok: true, text: text, source: "kugou", saved: sv > 0}
+                    }
+                    // 词空 ≠ 歌 miss：continue 试下一候选（真名同歌多版本常见）；
+                    // 3 条都空 ⇒ 落 LRCLIB 兜底（C4 修：原 break 首条空词即断链）
+                    }   // aok
+                }
+            }
+        } catch e { ldbg("[lyric] kugou 链异常: " + _str(e)) }
+
+        // ③ LRCLIB 兜底（v2 search → artist 容差 + duration ±2s → get/{id}）
+        try {
+            lrclib.prepare(client)
+            string q2 = title
+            if artist != "" { q2 = title + " " + artist }
+            Array[Dict[string, any]] cands = lrclib.search(client, q2, 10)
+            ldbg("[lyric][dbg] lrclib q=" + q2 + " cands=" + _str(cands.len()))
+            int dsec = 0
+            if dur != "" { try { dsec = _int(dur) } catch e { dsec = 0 } }
+            for cands to c {
+                string ca = _str(c.get("artist", ""))
+                // artist 容差：双向 contains（G.E.M. 前缀/中英混排都放过）
+                if artist != "" and ca != "" and not ca.has(artist) and not artist.has(ca) { continue }
+                if dsec > 0 {
+                    int cd = 0
+                    try { cd = _int(_str(c.get("duration", ""))) } catch e { cd = 0 }
+                    if cd > 0 {
+                        int diff = cd - dsec
+                        if diff < 0 { diff = 0 - diff }
+                        if diff > 2 { continue }
+                    }
+                }
+                Dict lr = lrclib.get(client, _str(c.get("id", "")))
+                string text = _str(lr.get("synced", ""))
+                if text == "" { text = _str(lr.get("plain", "")) }
+                if text != "" {
+                    bool saved = save_sidecar(lrcpath, text)
+                    client.close()
+                    return {ok: true, text: text, source: "lrclib", saved: saved}
+                }
+            }
+        } catch e { ldbg("[lyric] lrclib 链异常: " + _str(e)) }
+        client.close()
+    }
+    return {ok: false, error: "no_lyric"}
+}
+
+// GET /api/lyric/local?dir=&name=&duration=（duration 可缺省）
+func h_lyric_local(Dict req): Dict {
+    string dkey = http.query(req, "dir", "").trim()
+    string name = http.query(req, "name", "").trim()
+    string dur = http.query(req, "duration", "").trim()
+    if dkey == "" { return bad_param("缺少 dir") }
+    if name == "" { return bad_param("缺少 name") }
+    ldbg("[lyric][dbg] h query dir=" + dkey + " name=" + name)
+    Dict r = fetch_local_lyric(dkey, name, dur)
+    if _str(r.get("ok", "")) != "true" {
+        string err = _str(r.get("error", ""))
+        if err == "file_not_found" or err == "dir_not_found" {
+            return fail("not_found", 404, err, "看 GET /api/library")
+        }
+        return fail("no_lyric", 404, "没查到歌词（" + err + "）", "换一首或补 sidecar")
+    }
+    return http.json({ok: true, text: _str(r.get("text", "")),
+                     source: _str(r.get("source", "")),
+                     saved: r.get("saved", false) as bool})
+}
+
+// ==================== S2：登记批量补词（D5 主触发，§2.5）====================
+// 登记成功 → 通道投递 → 后台串行：无 .lrc 的逐个取词，500ms 间隔（LRCLIB 建议），
+// 失败静默（幂等：有词跳过；重登记同目录 = 补漏重跑）。进度可见性 = 列表 hasLrc 变真。
+
+var g_fill_ch = null
+
+func batch_fill() {
+    while true {
+        var c = g_fill_ch
+        if c == null { break }
+        if not (c is Channel) { break }
+        Channel ch = c as Channel
+        var v = ch.receive()
+        if v == null { break }
+        if v is Dict {
+            string key = _str((v as Dict).get("key", ""))
+            string root = ldirs.root_for(key)
+            if root == "" or not dirs.exists(root) { continue }
+            print("[lyric] 批量补词开始: " + key + " " + root)
+            for ldirs.scan_dir(root, key) to row {
+                bool hl = row.get("hasLrc", false) as bool
+                if hl { continue }
+                string nm = _str(row.get("name", ""))
+                if nm == "" { continue }
+                Dict r = fetch_local_lyric(key, nm, "")
+                print("[lyric] 补词 " + key + "/" + nm + " → " + _str(r.get("source", _str(r.get("error", "")))))
+                sleep(500)
+            }
+            print("[lyric] 批量补词完成: " + key)
+        }
+    }
+}
+
+func schedule_fill(string key) {
+    if g_fill_ch == null {
+        g_fill_ch = threads.channel(8)
+        var t = threads.start(batch_fill)
+        if t == null { print("[lyric] 补词线程没起来"); g_fill_ch = null; return }
+    }
+    g_fill_ch.send({key: key})
+}
+
+// ==================== 路由表（集中声明，PLAN.md §2.0）====================
+export func build_routes(): Array {
+    return [
+        {method: "GET", path: "/api/health", handler: h_health},
+        {method: "GET", path: "/api/search", handler: h_search},
+        {method: "GET", path: "/api/song",   handler: h_song},
+        {method: "GET", path: "/api/lyric",  handler: h_lyric},
+        {method: "POST", path: "/api/download",       handler: h_download},
+        {method: "GET", path: "/api/tasks",           handler: h_tasks},
+        {method: "GET", path: "/api/tasks/:id",       handler: h_task_detail},
+        {method: "POST", path: "/api/tasks/:id/cancel", handler: h_task_cancel},
+        {method: "POST", path: "/api/player/play",    handler: h_player_play},
+        {method: "POST", path: "/api/player/stop",    handler: h_player_stop},
+        {method: "GET",  path: "/api/player/status",  handler: h_player_status},
+        {method: "POST", path: "/api/admin/shutdown", handler: h_admin_shutdown},
+        {method: "GET",  path: "/api/library",              handler: h_library},
+        {method: "POST", path: "/api/library/dirs",         handler: h_library_dirs_add},
+        {method: "POST", path: "/api/library/dirs/remove",  handler: h_library_dirs_remove},
+        {method: "POST", path: "/api/config/download-dir",  handler: h_download_dir_set},
+        {method: "GET",  path: "/media/:dir/:name",         handler: h_media},
+        {method: "GET",  path: "/api/fx",                   handler: h_fx},
+        {method: "GET",  path: "/api/fx/preset",            handler: h_fx_preset_get},
+        {method: "POST", path: "/api/fx/preset",            handler: h_fx_preset_set},
+        {method: "GET",  path: "/api/lyric/local",          handler: h_lyric_local}
+    ]
+}
