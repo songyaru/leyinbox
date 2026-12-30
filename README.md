@@ -89,6 +89,10 @@ dotnet publish -c Release -r win-x64 --self-contained
 
 完整端点表、配置键位、测试方法见 [leyinbox-api/README.md](leyinbox-api/README.md)。
 
-## 许可
+## 说明与许可
 
-[MIT](LICENSE)。服务端 17 个协议文件源自 [LenoMusic](https://github.com/cheng8214/LenoMusic)（Apache-2.0）/ LenoLang（MIT），派生部分的版权声明继续保留。本工具只负责按你的要求取直链并保存到本地，不提供内容分发；下载内容的版权归各平台与权利人所有，请仅用于个人学习、试听与已购内容的备份。
+- **协议来源**：五源协议层照搬开源项目 [LenoMusic](https://github.com/cheng8214/LenoMusic)（Apache-2.0），17 个协议文件原样复用，API 层是它们的无头编排；派生部分的版权声明继续保留。
+- **使用范围**：搜索与下载仅供个人研究使用，下载的歌曲请在 24 小时内删除；不提供内容分发，下载内容的版权归各平台与权利人所有。
+- **本项目优势**：本地曲库登记为音源，小爱音箱语音点歌直接读本地库流播——同一套服务喂桌面、Windows 和音箱三个门面。
+
+许可：[MIT](LICENSE)。
